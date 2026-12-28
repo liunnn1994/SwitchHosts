@@ -1,0 +1,2 @@
+# Preserve bytes on checkout and add, including on machines with core.autocrlf enabled.
+* -text

@@ -1,0 +1,55 @@
+name: Desktop
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reject CRLF and lone CR in text files
+        shell: bash
+        run: |
+          if git grep -Il --cached -e $'\r' -- .; then
+            echo "Use LF line endings in the files listed above."
+            exit 1
+          else
+            test "$?" = 1
+          fi
+      - uses: jdx/mise-action@v3
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: v0.11.1
+      - run: mise run verify
+  package:
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: v0.11.1
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev build-essential pkg-config libgtk-4-dev libwebkitgtk-6.0-dev libasound2-dev libfontconfig-dev libfreetype-dev libssl-dev libvulkan1 libwayland-dev libx11-xcb-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+      - if: runner.os == 'Windows'
+        run: choco install nsis -y --no-progress
+      - run: ./scripts/package.ps1
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SwitchHosts-${{ runner.os }}
+          path: |
+            dist/*-portable.tar.gz
+            dist/SwitchHosts.exe
+            dist/SwitchHosts-Setup.exe
+          if-no-files-found: error

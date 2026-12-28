@@ -1,0 +1,15 @@
+{
+  "name": "SwitchHosts",
+  "id": "dev.switchhosts.nsh",
+  "version": "0.1.0",
+  "build": 1,
+  "icon": "icons/network.svg",
+  "appearance": "system",
+  "capabilities": {
+    "network": { "hosts": ["127.0.0.1"] },
+    "application": true,
+    "openUrl": { "schemes": ["http", "https"] },
+    "clipboard": true,
+    "picker": true
+  }
+}

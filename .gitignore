@@ -1,1 +1,7 @@
 vendor
+/backend/target
+/web
+/dist
+/*.log
+/.tools/
+/mise.local.toml
