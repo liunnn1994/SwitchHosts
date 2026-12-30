@@ -7,6 +7,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub enum ImportError {
     #[error("{0}")]
     Invalid(String),
+    #[error("cyclic_reference")]
+    Cycle { group: String, member: String },
+    #[error("循环引用修复已达到搜索上限，未创建副本。请在数据副本中手动解除部分循环后重试。")]
+    RepairLimit,
 }
 
 fn invalid(code: &str) -> ImportError {
@@ -17,13 +21,40 @@ fn invalid(code: &str) -> ImportError {
 pub struct Draft {
     pub root: Vec<Value>,
     pub contents: BTreeMap<String, String>,
+    pub missing: Vec<GroupReference>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum BackupVersion {
-    V3,
-    V4,
-    V5,
+#[derive(Clone, Debug)]
+pub struct GroupReference {
+    pub group: String,
+    pub member: String,
+}
+impl Serialize for GroupReference {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (&self.group, &self.member).serialize(serializer)
+    }
+}
+
+const FORMAT: &str = "switchhosts-backup";
+const VERSION: [u64; 4] = [5, 0, 0, 0];
+const SCHEMA: u64 = 1;
+const MANIFEST: &str = "switchhosts-data";
+const TRASH: &str = "switchhosts-trashcan";
+
+pub fn backup(manifest: Value, entries: impl Serialize, trash: Option<Value>) -> Value {
+    json!({"format":FORMAT,"version":VERSION,"schemaVersion":SCHEMA,
+        "manifest":manifest,"entries":entries,
+        "trashcan":trash.unwrap_or_else(|| json!({"format":TRASH,"schemaVersion":SCHEMA,"items":[]}))})
+}
+
+pub fn export(root: Vec<Value>, entries: impl Serialize) -> Value {
+    let mut data = backup(
+        json!({"format":MANIFEST,"schemaVersion":SCHEMA,"root":root}),
+        entries,
+        None,
+    );
+    data["exportedAt"] = json!(chrono::Utc::now().to_rfc3339());
+    data
 }
 
 const MAX_IMPORT_DEPTH: usize = 60;
@@ -37,7 +68,7 @@ fn children(node: &Value) -> &[Value] {
 fn id(node: &Value) -> &str {
     node["id"].as_str().unwrap()
 }
-fn kind(node: &Value) -> &str {
+pub fn kind(node: &Value) -> &str {
     node["type"].as_str().unwrap_or("local")
 }
 fn flatten<'a>(nodes: &'a [Value], out: &mut Vec<&'a Value>) {
@@ -47,102 +78,88 @@ fn flatten<'a>(nodes: &'a [Value], out: &mut Vec<&'a Value>) {
     }
 }
 
-/// Parse all supported backup versions without touching the data directory.
+/// Parse a SwitchHosts v5 backup without touching the data directory.
 pub fn parse(bytes: &[u8]) -> Result<Draft, ImportError> {
+    let draft = preview(bytes)?;
+    if !draft.missing.is_empty() {
+        return Err(invalid("invalid_reference"));
+    }
+    Ok(draft)
+}
+
+pub fn preview(bytes: &[u8]) -> Result<Draft, ImportError> {
     let data: Value = serde_json::from_slice(bytes).map_err(|_| invalid("parse_error"))?;
     let mut contents = BTreeMap::new();
-    let (root, version) = if data["format"] == "switchhosts-backup" {
-        if data.get("schemaVersion").is_some_and(|v| v != 1)
-            || data["manifest"]
-                .get("schemaVersion")
-                .is_some_and(|v| v != 1)
-        {
-            return Err(invalid("new_version"));
-        }
-        let root = data["manifest"]["root"]
-            .as_array()
-            .ok_or_else(|| invalid("invalid_data"))?;
-        validate_v5_shape(root)?;
-        let map = data["entries"]
-            .as_object()
-            .ok_or_else(|| invalid("invalid_data"))?;
-        for (key, value) in map {
-            contents.insert(
-                key.clone(),
-                value
-                    .as_str()
-                    .ok_or_else(|| invalid("invalid_data"))?
-                    .into(),
-            );
-        }
-        (import_v5_root(root), BackupVersion::V5)
-    } else {
-        match data["version"][0].as_u64() {
-            Some(3) => (
-                data["list"]
-                    .as_array()
-                    .ok_or_else(|| invalid("invalid_v3_data"))?
-                    .clone(),
-                BackupVersion::V3,
-            ),
-            Some(4) => {
-                let inner = data["data"]
-                    .as_object()
-                    .ok_or_else(|| invalid("invalid_data_key"))?;
-                let tree = inner
-                    .get("list")
-                    .and_then(|v| v.get("tree"))
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| invalid("invalid_data"))?
-                    .clone();
-                let collection = inner
-                    .get("collection")
-                    .map(|v| v.as_object().ok_or_else(|| invalid("invalid_data")))
-                    .transpose()?;
-                let hosts = collection
-                    .and_then(|v| v.get("hosts"))
-                    .map(|v| v.as_object().ok_or_else(|| invalid("invalid_data")))
-                    .transpose()?;
-                let rows = hosts
-                    .and_then(|v| v.get("data"))
-                    .map(|v| v.as_array().ok_or_else(|| invalid("invalid_data")))
-                    .transpose()?;
-                if rows.is_none() {
-                    // Sparse records represent untouched empty configurations;
-                    // a missing collection cannot establish that their content
-                    // was exported at all. Do not turn a truncated backup into
-                    // empty files, especially for replacement imports.
-                    let mut nodes = Vec::new();
-                    flatten(&tree, &mut nodes);
-                    if nodes.iter().any(|node| {
-                        ["local", "remote"].contains(&kind(node))
-                            && node["id"] != "0"
-                            && node["id"] != 0
-                            && node["is_sys"] != true
-                            && node["isSys"] != true
-                    }) {
-                        return Err(invalid("missing_content"));
-                    }
-                }
-                if let Some(rows) = rows {
-                    for entry in rows {
-                        let key = string_id(&entry["id"])?;
-                        let content = entry["content"]
-                            .as_str()
-                            .ok_or_else(|| invalid("invalid_data"))?;
-                        if contents.insert(key, content.into()).is_some() {
-                            return Err(invalid("duplicate_id"));
-                        }
-                    }
-                }
-                (tree, BackupVersion::V4)
+    let version = data["version"]
+        .as_array()
+        .ok_or_else(|| invalid("invalid_backup"))?;
+    if data["format"] != FORMAT
+        || version.len() != VERSION.len()
+        || version[0] != VERSION[0]
+        || !version.iter().all(Value::is_u64)
+        || data["manifest"]["format"] != MANIFEST
+    {
+        return Err(invalid("invalid_backup"));
+    }
+    if data["schemaVersion"] != SCHEMA || data["manifest"]["schemaVersion"] != SCHEMA {
+        return Err(invalid("new_version"));
+    }
+    let items = match data.get("trashcan") {
+        None => &[][..],
+        Some(trash) => {
+            if trash["format"] != TRASH || trash["schemaVersion"] != SCHEMA {
+                return Err(invalid("invalid_backup"));
             }
-            Some(n) if n > 4 => return Err(invalid("new_version")),
-            _ => return Err(invalid("invalid_data")),
+            trash["items"]
+                .as_array()
+                .ok_or_else(|| invalid("invalid_backup"))?
+                .as_slice()
         }
     };
+    let root = data["manifest"]["root"]
+        .as_array()
+        .ok_or_else(|| invalid("invalid_data"))?;
+    validate_v5_shape(root)?;
+    let map = data["entries"]
+        .as_object()
+        .ok_or_else(|| invalid("invalid_data"))?;
+    for (key, value) in map {
+        contents.insert(
+            key.clone(),
+            value
+                .as_str()
+                .ok_or_else(|| invalid("invalid_data"))?
+                .into(),
+        );
+    }
+    let root = import_v5_root(root);
     let mut seen = HashSet::new();
-    let root = normalize(&root, version, &mut contents, &mut seen, 0)?;
+    let mut root = normalize(&root, &mut contents, &mut seen, 0)?;
+    let mut missing = Vec::new();
+    // Original v5 backups keep group links to trashed profiles, including folder children.
+    let mut trash = Vec::new();
+    for item in items {
+        if let Some(node) = item.get("data") {
+            flatten(std::slice::from_ref(node), &mut trash);
+        }
+    }
+    let deleted: HashSet<_> = trash
+        .into_iter()
+        .filter_map(|n| string_id(&n["id"]).ok())
+        .collect();
+    // Missing members outside the trash require explicit approval of each group/member pair.
+    retain_references(&mut root, &mut |group, member| {
+        if seen.contains(member) {
+            return true;
+        }
+        if !deleted.contains(member) {
+            missing.push(GroupReference {
+                group: group.to_owned(),
+                member: member.to_owned(),
+            });
+        }
+        false
+    });
     if root.is_empty() {
         return Err(invalid("empty_import"));
     }
@@ -151,8 +168,12 @@ pub fn parse(bytes: &[u8]) -> Result<Draft, ImportError> {
     crate::tree::collect_content_ids(&root, &mut content_ids);
     let content_ids: HashSet<_> = content_ids.into_iter().collect();
     contents.retain(|key, _| content_ids.contains(key));
-    let draft = Draft { root, contents };
-    validate_references(&draft)?;
+    let draft = Draft {
+        root,
+        contents,
+        missing,
+    };
+    validate_references(&draft.root, false)?;
     Ok(draft)
 }
 
@@ -161,6 +182,14 @@ pub fn parse(bytes: &[u8]) -> Result<Draft, ImportError> {
 fn validate_v5_shape(nodes: &[Value]) -> Result<(), ImportError> {
     for node in nodes {
         if !node.is_object() || node.get("type").is_some_and(|v| !v.is_string()) {
+            return Err(invalid("invalid_data"));
+        }
+        string_id(&node["id"])?;
+        if node["extras"].as_object().is_some_and(|fields| {
+            fields
+                .keys()
+                .any(|key| crate::tree_format::reserved_field(key))
+        }) {
             return Err(invalid("invalid_data"));
         }
         if let Some(nested) = node.get("children") {
@@ -223,17 +252,37 @@ fn import_v5_root(nodes: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-fn string_id(value: &Value) -> Result<String, ImportError> {
+// Live directory trees can retain references to profiles moved to the trash.
+// Keep malformed values for the normal import validator to reject.
+pub fn retain_references(nodes: &mut [Value], retain: &mut impl FnMut(&str, &str) -> bool) {
+    for node in nodes {
+        if kind(node) == "group" {
+            let group = string_id(&node["id"]).unwrap_or_default();
+            let mut keep = |id: &Value| match string_id(id) {
+                Ok(id) => retain(&group, &id),
+                Err(_) => true,
+            };
+            for path in ["/include", "/group/include"] {
+                if let Some(refs) = node.pointer_mut(path).and_then(Value::as_array_mut) {
+                    refs.retain(&mut keep);
+                }
+            }
+        }
+        if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
+            retain_references(children, retain);
+        }
+    }
+}
+
+pub fn string_id(value: &Value) -> Result<String, ImportError> {
     match value {
         Value::String(s) if !s.is_empty() => Ok(s.clone()),
-        Value::Number(n) => Ok(n.to_string()),
         _ => Err(invalid("invalid_data")),
     }
 }
 
 fn normalize(
     nodes: &[Value],
-    version: BackupVersion,
     contents: &mut BTreeMap<String, String>,
     seen: &mut HashSet<String>,
     depth: usize,
@@ -257,15 +306,7 @@ fn normalize(
         if seen.len() > 10_000 {
             return Err(invalid("invalid_data"));
         }
-        let type_field = if version == BackupVersion::V3 {
-            raw.get("where").or(raw.get("type"))
-        } else {
-            raw.get("type")
-        };
-        if type_field.is_some_and(|v| !v.is_string()) {
-            return Err(invalid("invalid_data"));
-        }
-        let node_kind = type_field.and_then(Value::as_str).unwrap_or("local");
+        let node_kind = kind(raw);
         if !["local", "remote", "group", "folder"].contains(&node_kind) {
             return Err(invalid("invalid_data"));
         }
@@ -278,46 +319,31 @@ fn normalize(
         if raw.get("title").is_some_and(|v| !v.is_string()) {
             return Err(invalid("invalid_data"));
         }
-        for key in [
-            "url",
-            "source",
-            "last_refresh",
-            "last_attempt",
-            "domain_refresh_status",
-        ] {
+        if raw["title"].as_str().is_none_or(|v| v.trim().is_empty()) {
+            node.insert("title".into(), json!("Untitled"));
+        }
+        for key in ["last_refresh", "last_attempt"] {
             if raw.get(key).is_some_and(|v| !v.is_string()) {
                 return Err(invalid("invalid_data"));
             }
         }
-        for key in [
-            "refresh_interval",
-            "last_refresh_ms",
-            "last_attempt_ms",
-            "folder_mode",
-        ] {
+        for key in ["last_refresh_ms", "last_attempt_ms", "folder_mode"] {
             if raw.get(key).is_some_and(|v| v.as_u64().is_none()) {
                 return Err(invalid("invalid_data"));
             }
         }
-        if raw.get("domains").is_some_and(|v| {
-            v.as_array()
-                .is_none_or(|a| a.iter().any(|v| !v.is_string()))
-        }) {
+        if raw.get("customCaPem").is_some() {
+            return Err(invalid("invalid_certificate"));
+        }
+        crate::remote::certificates(raw).map_err(|_| invalid("invalid_certificate"))?;
+        if !crate::dns::valid_domain_fields(raw) {
             return Err(invalid("invalid_data"));
         }
-        if let Some(results) = raw.get("domain_results")
-            && serde_json::from_value::<Vec<crate::dns::DomainResult>>(results.clone()).is_err()
+        if raw
+            .get("refresh_interval")
+            .is_some_and(|v| crate::model::refresh_seconds(v).is_none())
         {
             return Err(invalid("invalid_data"));
-        }
-        if version == BackupVersion::V3
-            && let Some(hours) = raw.get("refresh_interval")
-        {
-            let seconds = hours
-                .as_u64()
-                .and_then(|n| n.checked_mul(3600))
-                .ok_or_else(|| invalid("invalid_data"))?;
-            node.insert("refresh_interval".into(), json!(seconds));
         }
         if node_kind == "folder" {
             let source = match raw.get("children") {
@@ -327,7 +353,7 @@ fn normalize(
             };
             node.insert(
                 "children".into(),
-                json!(normalize(source, version, contents, seen, depth + 1)?),
+                json!(normalize(source, contents, seen, depth + 1)?),
             );
         } else if raw
             .get("children")
@@ -348,84 +374,283 @@ fn normalize(
             node.remove("include");
         }
         if ["local", "remote"].contains(&node_kind) {
-            if version == BackupVersion::V3 {
-                contents.insert(
-                    key.clone(),
-                    raw.get("content")
-                        .map(|v| v.as_str().ok_or_else(|| invalid("invalid_data")))
-                        .transpose()?
-                        .unwrap_or("")
-                        .into(),
-                );
-            }
-            // PotDb creates content records lazily, so untouched v4 nodes
-            // legitimately have no record. V5 exports always include every
-            // content-owning node; a missing v5 entry remains an error.
-            if version == BackupVersion::V4 {
-                contents.entry(key.clone()).or_default();
-            }
             let content = contents
                 .get_mut(&key)
                 .ok_or_else(|| invalid("missing_content"))?;
-            *content = content.replace("\r\n", "\n").replace('\r', "\n");
+            *content = crate::hosts_text::normalize_line_endings(content);
+            if node_kind == "remote" {
+                crate::dns::sync_domain_target(&mut node, content);
+            }
         }
         result.push(Value::Object(node));
     }
     Ok(result)
 }
 
-fn validate_references(draft: &Draft) -> Result<(), ImportError> {
+pub fn validate_references(root: &[Value], allow_missing: bool) -> Result<(), ImportError> {
+    validate_graph(root, GraphMode::Validate { allow_missing }).map(|_| ())
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static GRAPH_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub enum GraphMode<'a> {
+    Validate {
+        allow_missing: bool,
+    },
+    Repair {
+        trash: &'a [Value],
+        max_passes: usize,
+    },
+}
+
+pub fn validate_graph(
+    root: &[Value],
+    mode: GraphMode<'_>,
+) -> Result<Vec<GroupReference>, ImportError> {
+    let repair = matches!(mode, GraphMode::Repair { .. });
+    let (trash, allow_missing, max_passes) = match mode {
+        GraphMode::Validate { allow_missing } => (&[][..], allow_missing, 1),
+        GraphMode::Repair { trash, max_passes } => (trash, true, max_passes),
+    };
     let mut nodes = Vec::new();
-    flatten(&draft.root, &mut nodes);
-    let by_id: HashMap<_, _> = nodes.iter().map(|n| (id(n), *n)).collect();
-    fn visit<'a>(
-        key: &'a str,
-        nodes: &HashMap<&'a str, &'a Value>,
-        visiting: &mut HashSet<&'a str>,
-        heights: &mut HashMap<&'a str, usize>,
-        depth: usize,
-    ) -> Result<usize, ImportError> {
-        if depth > MAX_IMPORT_DEPTH {
-            return Err(invalid("invalid_data"));
-        }
-        if let Some(&height) = heights.get(key) {
-            // Reusing a validated subgraph must account for its full depth,
-            // not just the single edge to it. Otherwise node ordering lets
-            // arbitrarily deep chains bypass the limit and overflow the UI.
-            return if depth + height <= MAX_IMPORT_DEPTH {
-                Ok(height)
-            } else {
-                Err(invalid("invalid_data"))
-            };
-        }
-        if !visiting.insert(key) {
-            return Err(invalid("cyclic_reference"));
-        }
-        let node = nodes.get(key).ok_or_else(|| invalid("invalid_reference"))?;
-        let mut height = 0;
+    flatten(root, &mut nodes);
+    flatten(trash, &mut nodes);
+    let by_id: HashMap<_, _> = nodes.iter().enumerate().map(|(i, n)| (id(n), i)).collect();
+    let mut edges = vec![Vec::new(); nodes.len()];
+    let mut incoming = vec![0usize; nodes.len()];
+    let mut connect = |from: usize, to: usize| {
+        edges[from].push(to);
+        incoming[to] += 1;
+    };
+    for (i, node) in nodes.iter().enumerate() {
         for child in children(node) {
-            height = height.max(1 + visit(id(child), nodes, visiting, heights, depth + 1)?);
+            connect(i, by_id[id(child)]);
         }
         if kind(node) == "group" {
             for reference in node["include"].as_array().unwrap() {
-                height = height.max(
-                    1 + visit(
-                        reference.as_str().unwrap(),
-                        nodes,
-                        visiting,
-                        heights,
-                        depth + 1,
-                    )?,
+                if let Some(&member) = by_id.get(reference.as_str().unwrap()) {
+                    connect(i, member);
+                } else if !allow_missing {
+                    return Err(invalid("invalid_reference"));
+                }
+            }
+        }
+    }
+    // Only top-level trash entries are restored separately. Missing parents fall back to root.
+    for item in trash {
+        if let Some(parent) = item["previous_parent"].as_str()
+            && let Some(&folder) = by_id.get(parent)
+            && kind(nodes[folder]) == "folder"
+        {
+            connect(folder, by_id[id(item)]);
+        }
+    }
+
+    type Edge = (usize, usize);
+    let reverse = std::cell::LazyCell::new(|| {
+        let mut reverse = vec![Vec::new(); nodes.len()];
+        for (from, links) in edges.iter().enumerate() {
+            for &to in links {
+                reverse[to].push(from);
+            }
+        }
+        reverse
+    });
+    // Also bound total work on large graphs. Trials, backtracking and restoration all count.
+    let pass_cost = nodes.len() + incoming.iter().sum::<usize>();
+    let mut remaining = max_passes.min((16_777_216 / pass_cost.max(1)).max(1));
+    let mut traverse = |cuts: &HashSet<Edge>| {
+        remaining = remaining.checked_sub(1).ok_or(ImportError::RepairLimit)?;
+        #[cfg(test)]
+        GRAPH_PASSES.with(|count| count.set(count.get() + 1));
+        let mut pending = incoming.clone();
+        if !cuts.is_empty() {
+            for (from, links) in edges.iter().enumerate() {
+                for &to in links {
+                    if cuts.contains(&(from, to)) {
+                        pending[to] -= 1;
+                    }
+                }
+            }
+        }
+        let mut depth = vec![0usize; nodes.len()];
+        let mut ready: Vec<_> = (0..nodes.len()).filter(|&i| pending[i] == 0).collect();
+        let mut folder_depth = vec![0usize; if trash.is_empty() { 0 } else { nodes.len() }];
+        while let Some(i) = ready.pop() {
+            let folder = !trash.is_empty() && kind(nodes[i]) == "folder";
+            if folder && folder_depth[i] >= crate::model::MAX_FOLDER_DEPTH {
+                return Err(invalid("invalid_data: depth"));
+            }
+            for &next in &edges[i] {
+                if cuts.contains(&(i, next)) {
+                    continue;
+                }
+                if folder {
+                    folder_depth[next] = folder_depth[i] + 1;
+                }
+                depth[next] = depth[next].max(depth[i] + 1);
+                pending[next] -= 1;
+                if pending[next] == 0 {
+                    ready.push(next);
+                }
+            }
+        }
+        Ok((pending, depth))
+    };
+
+    // Plan on indices only. A later component can reveal a path that is too deep
+    // for a cut chosen upstream, so keep alternatives until the whole graph passes.
+    let mut cuts = HashSet::new();
+    let mut choices: Vec<(Edge, Vec<Edge>)> = Vec::new();
+    loop {
+        let (pending, depth) = traverse(&cuts)?;
+        if let Some(end) = depth.iter().position(|&d| d > MAX_IMPORT_DEPTH) {
+            if choices.is_empty() {
+                return Err(invalid("invalid_data"));
+            }
+            // Undoing a cut can reconnect an ancestor, so use the original graph here.
+            let ancestors = ancestors_of(end, &reverse, &HashSet::new());
+            loop {
+                let (old, mut alternatives) =
+                    choices.pop().ok_or_else(|| invalid("invalid_data"))?;
+                cuts.remove(&old);
+                if ancestors[old.0]
+                    && let Some(next) = alternatives.pop()
+                {
+                    cuts.insert(next);
+                    choices.push((next, alternatives));
+                    break;
+                }
+            }
+            continue;
+        }
+        if pending.iter().all(|&n| n == 0) {
+            // Later cuts may have made earlier ones redundant. Restoring edges can
+            // only add paths, so a failed restoration never needs a second try.
+            let mut removed = Vec::new();
+            for (edge, _) in choices {
+                cuts.remove(&edge);
+                let (pending, depth) = traverse(&cuts)?;
+                if pending.iter().any(|&n| n != 0) || depth.iter().any(|&d| d > MAX_IMPORT_DEPTH) {
+                    cuts.insert(edge);
+                    removed.push(GroupReference {
+                        group: id(nodes[edge.0]).into(),
+                        member: id(nodes[edge.1]).into(),
+                    });
+                }
+            }
+            return Ok(removed);
+        }
+        // The last DFS root in the residual graph belongs to a source SCC.
+        // Its remaining ancestors are exactly that SCC, independent of other cycles.
+        let mut visited = vec![false; nodes.len()];
+        let mut start = 0;
+        for i in 0..nodes.len() {
+            if pending[i] == 0 || visited[i] {
+                continue;
+            }
+            start = i;
+            let mut stack = vec![i];
+            while let Some(v) = stack.pop() {
+                if std::mem::replace(&mut visited[v], true) {
+                    continue;
+                }
+                stack.extend(
+                    edges[v]
+                        .iter()
+                        .copied()
+                        .filter(|&n| !cuts.contains(&(v, n))),
                 );
             }
         }
-        visiting.remove(key);
-        heights.insert(key, height);
-        Ok(height)
+        let component = ancestors_of(start, &reverse, &cuts);
+        let inside = |i: usize| pending[i] > 0 && component[i];
+        let mut path = Vec::new();
+        let mut seen = HashMap::new();
+        let mut i = start;
+        let cycle = loop {
+            if let Some(begin) = seen.insert(i, path.len()) {
+                break &path[begin..];
+            }
+            let prev = reverse[i]
+                .iter()
+                .copied()
+                .filter(|&p| inside(p) && !cuts.contains(&(p, i)))
+                .min_by_key(|&p| id(nodes[p]))
+                .ok_or_else(|| invalid("invalid_data"))?;
+            path.push((prev, i));
+            i = prev;
+        };
+        let mut candidates: Vec<Edge> = cycle
+            .iter()
+            .copied()
+            .filter(|&(g, _)| kind(nodes[g]) == "group")
+            .collect();
+        candidates.sort_unstable_by_key(|&(g, _)| (depth[g], id(nodes[g])));
+        let mut partial = Vec::new();
+        let mut complete = Vec::new();
+        let mut frontiers = HashSet::new();
+        let mut too_deep = None;
+        for edge @ (group, member) in candidates.into_iter().rev() {
+            if !repair {
+                return Err(ImportError::Cycle {
+                    group: id(nodes[group]).into(),
+                    member: id(nodes[member]).into(),
+                });
+            }
+            if cycle.len() > MAX_IMPORT_DEPTH + 1 {
+                partial.push(edge);
+                continue;
+            }
+            cuts.insert(edge);
+            let (trial, trial_depth) = traverse(&cuts)?;
+            cuts.remove(&edge);
+            if trial_depth.iter().any(|&d| d > MAX_IMPORT_DEPTH) {
+                // Keep one witness for upstream backtracking if every cut fails.
+                too_deep = Some(edge);
+                continue;
+            }
+            if (0..nodes.len()).any(|n| inside(n) && trial[n] != 0) {
+                partial.push(edge);
+                continue;
+            }
+            // Once this source SCC is resolved, only the depths entering the
+            // remaining graph can differ between cuts. Explore each state once.
+            let frontier: Vec<_> = trial
+                .iter()
+                .zip(trial_depth)
+                .filter_map(|(&n, d)| (n != 0).then_some(d as u8))
+                .collect();
+            if frontiers.insert(frontier) {
+                complete.push(edge);
+            }
+        }
+        let mut alternatives: Vec<_> = complete.into_iter().chain(partial).rev().collect();
+        if alternatives.is_empty() {
+            alternatives.extend(too_deep);
+        }
+        let next = alternatives.pop().ok_or_else(|| invalid("invalid_data"))?;
+        cuts.insert(next);
+        choices.push((next, alternatives));
     }
-    let mut heights = HashMap::new();
-    for node in nodes {
-        visit(id(node), &by_id, &mut HashSet::new(), &mut heights, 0)?;
+}
+
+fn ancestors_of(start: usize, reverse: &[Vec<usize>], cuts: &HashSet<(usize, usize)>) -> Vec<bool> {
+    let mut seen = vec![false; reverse.len()];
+    let mut stack = vec![start];
+    while let Some(v) = stack.pop() {
+        if std::mem::replace(&mut seen[v], true) {
+            continue;
+        }
+        stack.extend(
+            reverse[v]
+                .iter()
+                .copied()
+                .filter(|&p| !cuts.contains(&(p, v))),
+        );
     }
-    Ok(())
+    seen
 }

@@ -8,6 +8,7 @@
   "capabilities": {
     "network": { "hosts": ["127.0.0.1"] },
     "application": true,
+    "windows": true,
     "openUrl": { "schemes": ["http", "https"] },
     "clipboard": true,
     "picker": true

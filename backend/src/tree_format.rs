@@ -80,6 +80,33 @@ const REMOTE_METADATA: &[(&str, &str)] = &[
     ("last_attempt_ms", "lastAttemptMs"),
 ];
 
+// Modeled keys remain reserved even when omitted or set to their default.
+pub fn reserved_field(key: &str) -> bool {
+    matches!(
+        key,
+        KEY_ID
+            | KEY_TYPE
+            | KEY_TITLE
+            | KEY_ON
+            | KEY_CHILDREN
+            | KEY_EXTRAS
+            | KEY_V5_IS_SYS
+            | KEY_LEGACY_IS_SYS
+            | KEY_V5_GROUP
+            | KEY_LEGACY_INCLUDE
+            | KEY_V5_FOLDER
+            | KEY_LEGACY_FOLDER_MODE
+            | KEY_LEGACY_IS_COLLAPSED
+            | KEY_LEGACY_URL
+            | KEY_LEGACY_LAST_REFRESH
+            | KEY_LEGACY_LAST_REFRESH_MS
+            | KEY_LEGACY_REFRESH_INTERVAL
+            | "contentFile"
+            | "content"
+            | "where"
+    ) || REMOTE_METADATA.iter().any(|(field, _)| key == *field)
+}
+
 // ===========================================================================
 // v5 → renderer (legacy) (on load)
 // ===========================================================================
@@ -202,8 +229,7 @@ fn v5_node_to_legacy(node: &Value, collapsed_set: &HashSet<&str>) -> Value {
     // Restore extras (from v5 envelope) onto the legacy object.
     if let Some(extras) = obj.get(KEY_EXTRAS).and_then(Value::as_object) {
         for (k, v) in extras {
-            // Don't let extras shadow modeled keys we just set.
-            if !out.contains_key(k) {
+            if !reserved_field(k) && !obj.contains_key(k) {
                 out.insert(k.clone(), v.clone());
             }
         }
@@ -244,10 +270,10 @@ mod tests {
     }
 
     #[test]
-    fn existing_domain_discriminator_in_extras_is_still_readable() {
+    fn extras_cannot_supply_a_missing_source_discriminator() {
         let original = json!({"id":"old", "type":"remote", "source":{"url":"github.com", "lastRefreshMs":100}, "extras":{"source":"domain"}});
         let legacy = v5_root_to_legacy(&[original], &[]);
-        assert_eq!(legacy[0]["source"], "domain");
+        assert!(legacy[0].get("source").is_none());
         assert_eq!(legacy[0]["url"], "github.com");
         assert_eq!(legacy[0]["last_refresh_ms"], 100);
     }

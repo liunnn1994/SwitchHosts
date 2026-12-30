@@ -3,10 +3,14 @@
 
 use std::io;
 
+pub(crate) fn normalize_line_endings(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 /// Remove BOMs before records (including BOMs left by concatenated sources),
 /// preserving indentation and comment text, and normalize line endings to LF.
 pub(crate) fn normalize(content: &str) -> String {
-    let lf = content.replace("\r\n", "\n").replace('\r', "\n");
+    let lf = normalize_line_endings(content);
     let mut result = String::with_capacity(lf.len());
     for line in lf.split_inclusive('\n') {
         let rest = line.trim_start_matches([' ', '\t', '\u{feff}']);

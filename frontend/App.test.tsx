@@ -1,5 +1,138 @@
 import { expect, open, test } from "nsh/test";
-import { afterTrash, commentLinks, flatten, groupText, highlights, type Item } from "./hosts";
+import { createWorkspace } from "./workspace";
+import { createWebSettings } from "./webSettings";
+import {
+  createDraftStore,
+  draftConflicts,
+  acknowledgeDraft,
+  parseDraft,
+  sameDraft,
+} from "./drafts";
+import {
+  draftStorageKey,
+  domainNames,
+  refreshBlock,
+  draftMatch,
+  lineEdits,
+  searchIndex,
+  replaceAt,
+  selectImports,
+  leaves,
+  afterTrash,
+  commentLinks,
+  flatten,
+  groupText,
+  highlights,
+  type Item,
+} from "./hosts";
+
+test("directory switch isolates web settings until a retry succeeds", async () => {
+  let scope = "a",
+    broken = true;
+  const writes: unknown[] = [];
+  const form = createWebSettings(
+    () => scope,
+    async (req) => {
+      if (req.settings) writes.push(req);
+      if (scope === "b" && broken) throw Error("broken settings");
+      return {
+        port: scope === "a" ? 50761 : 50762,
+        hosts: scope + ".test",
+        allow: scope + ".client",
+        custom: false,
+        urls: [],
+      };
+    },
+  );
+  await form.update("read");
+  form.passwords.set(["do-not-copy"]);
+  scope = "b";
+  form.clearWebSettings();
+  expect(await form.update("read").catch(String)).toContain("broken settings");
+  expect(form.webScope()).toBe("");
+  expect(form.webHosts()).toBe("");
+  expect(form.webAllow()).toBe("");
+  expect(form.passwords()).toEqual([""]);
+  await form.update("start").catch(() => {});
+  expect(writes.length).toBe(0);
+  broken = false;
+  await form.update("read");
+  await form.update("start");
+  expect(writes).toMatchObject([
+    {
+      draftScope: "b",
+      settings: { allow: "b.client", hosts: "b.test", port: 50762 },
+    },
+  ]);
+  expect(JSON.stringify(writes).includes("do-not-copy")).toBe(false);
+});
+
+test("running Web port updates never submit or discard hidden edits", async () => {
+  const requests: unknown[] = [];
+  const form = createWebSettings(
+    () => "one",
+    async (req) => {
+      requests.push(req);
+      return {
+        port: 50761,
+        hosts: "active",
+        allow: "client",
+        custom: true,
+        urls: req.enabled ? ["http://localhost"] : [],
+      };
+    },
+  );
+  await form.update("read");
+  const start = form.update("start");
+  form.webHosts.set("unsaved");
+  form.webAllow.set("pending");
+  form.passwords.set(["secret"]);
+  await start;
+  form.webPort.set("50762");
+  await form.update("start");
+  expect(requests[2]).toEqual({
+    action: "webControl",
+    enabled: true,
+    draftScope: "one",
+    settings: { port: 50762 },
+  });
+  await form.update("stop");
+  expect(form.webHosts()).toBe("unsaved");
+  expect(form.webAllow()).toBe("pending");
+  expect(form.passwords()).toEqual(["secret"]);
+});
+
+test("Web settings responses preserve newer edits and clear only submitted passwords", async () => {
+  const form = createWebSettings(
+    () => "one",
+    async () => ({
+      port: 50761,
+      hosts: "old.test",
+      allow: "old.client",
+      custom: true,
+      urls: [],
+    }),
+  );
+  await form.update("read");
+  form.passwords.set(["first"]);
+  const saving = form.update("save");
+  form.webPort.set("50762");
+  form.webHosts.set("new.test");
+  form.webAllow.set("new.client");
+  form.passwords.set(["second"]);
+  await saving;
+  expect(form.webPort()).toBe("50762");
+  expect(form.webHosts()).toBe("new.test");
+  expect(form.webAllow()).toBe("new.client");
+  expect(form.passwords()).toEqual(["second"]);
+  const next = form.update("save");
+  form.resetPassword.set(true);
+  await next;
+  expect(form.resetPassword()).toBe(true);
+  expect(form.passwords()).toEqual([""]);
+  await form.update("save");
+  expect(form.resetPassword()).toBe(false);
+});
 
 test("web requires an access code", async () => {
   const app = await open("./App.tsx", {
@@ -10,6 +143,7 @@ test("web requires an access code", async () => {
   });
   await app.press("中文");
   await app.waitFor("连接本机服务");
+  await app.waitFor("label:语言");
   expect(app.texts()).toContain("SwitchHosts");
 });
 test("group previews resolve cycles and each leaf once, even in collapsed folders", () => {
@@ -21,7 +155,13 @@ test("group previews resolve cycles and each leaf once, even in collapsed folder
       on: false,
       children: [{ id: "a", type: "local", title: "A", on: false }],
     },
-    { type: "group", id: "g", title: "G", on: true, include: ["a", "g", "a", "missing"] },
+    {
+      type: "group",
+      id: "g",
+      title: "G",
+      on: true,
+      include: ["a", "g", "a", "missing"],
+    },
   ];
   expect(flatten(tree, ["folder"]).length).toBe(2);
   expect(groupText("g", flatten(tree), { a: "::1 localhost" })).toBe("::1 localhost");
@@ -35,33 +175,190 @@ for (const platform of ["windows", "macos", "linux"] as const) {
     expect(app.texts().includes("Connect to local service")).toBe(false);
   });
 }
-async function loggedIn(pending = false) {
+function responseGate() {
+  let release!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { waiting, release };
+}
+async function loggedIn(
+  pending = false,
+  rejectSave = false,
+  options: {
+    width?: number;
+    errorCode?: string;
+    content?: string;
+    storage?: Record<string, string>;
+    delay?: number;
+    syncDelay?: number;
+    overwrite?: boolean;
+    hold?: (action: string, count: number) => Promise<void> | undefined;
+    poll?: () => void;
+    scope?: () => string;
+    emptyHistory?: () => boolean;
+    conflict?: boolean;
+    replaceConflict?: boolean;
+    secondLocal?: boolean;
+    extra?: Item[];
+    trash?: Item[];
+    purged?: () => boolean;
+    previousScope?: string;
+    missing?: [string, string][];
+    imported?: boolean;
+    legacyDomain?: boolean;
+    remote?: Partial<Item>;
+    standaloneWeb?: boolean;
+    deleted?: boolean;
+  } = {},
+) {
+  let replacement: string | undefined;
+  let newer = false,
+    deleted = !!options.deleted;
   const requests: unknown[] = [];
   const app = await open("./App.tsx", {
     platform: "web",
-    width: 1060,
+    width: options.width ?? 1060,
     height: 700,
     locale: "en",
+    storage: options.storage,
     network: {
       "POST http://127.0.0.1:*/api/login": () => ({ body: { token: "test" } }),
-      "POST http://127.0.0.1:*/api": (req) => {
+      "POST http://127.0.0.1:*/api": async (req) => {
         const action = JSON.parse(req.body!);
+        const delayedPoll = action.action === "state" && action.rev !== undefined && !!options.poll;
+        if (delayedPoll) {
+          newer = true;
+          options.poll?.();
+        }
         if (action.action !== "state" || action.rev === undefined) requests.push(action);
+        if (options.hold) await options.hold(action.action, requests.length);
+        if (rejectSave && ["save", "update", "create"].includes(action.action))
+          return { status: 400, body: "write failed" };
+        if (
+          options.poll &&
+          newer &&
+          ["update", "create", "network"].includes(action.action) &&
+          action.rev !== 3
+        )
+          return { status: 400, body: "conflict" };
+        if (options.conflict && action.action === "recording" && !newer) {
+          newer = true;
+          return { status: 400, body: "conflict", delay: options.delay };
+        }
+        if (action.action === "fetchBackup" || action.action === "export")
+          return { delay: options.delay, body: testBackup("::1 fetched") };
+        if (action.action === "preview")
+          return {
+            delay: options.delay,
+            body: {
+              rev: 2,
+              root: [
+                { id: "d", type: "local", title: "Dependency", on: false },
+                {
+                  id: "g",
+                  type: "group",
+                  title: "Dependent",
+                  on: false,
+                  include: ["d"],
+                },
+                { id: "u", type: "local", title: "Unrelated", on: false },
+              ],
+              entries: action.backup.entries ?? { d: "::1 a", u: "::1 b" },
+              missing: options.missing,
+            },
+          };
+        if (options.errorCode && action.action === "refresh")
+          return { status: 400, body: options.errorCode };
+        if (action.action === "delete") deleted = true;
+        if (action.action === "restore") deleted = false;
+        if (action.action === "replace" && options.replaceConflict && !newer) {
+          newer = true;
+          replacement = "::1 dev.test dev.test";
+          return { status: 400, body: "conflict" };
+        }
+        if (action.action === "replace") replacement = action.entries["1"];
         const on = action.action === "toggle";
+        const changed = options.poll && newer;
+        const dev = {
+          type: "local",
+          id: "1",
+          title: changed ? "Updated elsewhere" : "Dev",
+          on,
+        };
         return {
+          delay: delayedPoll
+            ? 500
+            : action.action === "state" && requests.length > 1
+              ? options.syncDelay
+              : action.action === "save" || action.action === "replace"
+                ? options.delay
+                : 0,
           body: {
+            draftScope: options.scope?.() ?? "one",
+            standaloneWeb: options.standaloneWeb,
+            proxy: action.proxy?.trim() ?? (changed ? "http://new.test" : "http://old.test"),
+            dns: changed ? "google" : "alidns",
+            custom: "",
+            startup: false,
+            previousDraftScope: options.previousScope,
+            overwrite: options.overwrite,
+            history_limit: action.limit ?? (changed ? 4 : 1),
             root: [
-              { type: "local", id: "1", title: "Dev", on },
-              { type: "remote", id: "2", title: "Team", url: "https://example.test/hosts", on: false },
+              ...(deleted || options.purged?.() ? [] : [dev]),
+              ...(options.extra ?? []),
+              ...(options.secondLocal
+                ? [{ type: "local", id: "3", title: "Other", on: false }]
+                : []),
+              {
+                type: "remote",
+                id: "2",
+                title: "Team",
+                auto: !options.imported,
+                ...(options.legacyDomain
+                  ? {
+                      source: "domain",
+                      url: "  Legacy.Test  ",
+                      domain_results: [
+                        {
+                          domain: "legacy.test",
+                          status: "failed",
+                          ips: [],
+                          error: "dns_http",
+                          error_status: 503,
+                        },
+                      ],
+                    }
+                  : {
+                      url: changed ? "https://new.test/hosts" : "https://example.test/hosts",
+                    }),
+                ...options.remote,
+                on: false,
+              },
             ],
-            entries: { "1": "::1 dev.test" },
-            rev: on ? 3 : 2,
+            entries: {
+              ...Object.fromEntries(
+                (options.extra ?? []).map((n) => [n.id, "::1 " + n.id + ".test"]),
+              ),
+              ...(options.secondLocal ? { "3": "other saved" } : {}),
+              "1": action.drafts?.[0]?.text ?? replacement ?? options.content ?? "::1 dev.test",
+            },
+            rev: on || newer ? 3 : 2,
             pending,
             pendingId: pending ? "journal-1" : null,
             system: "",
             path: "sandbox.hosts",
-            history: [],
-            trash: [],
+            history:
+              options.emptyHistory?.() || action.action === "clearHistory"
+                ? []
+                : [
+                    ...(newer ? [{ date: "2026-12-28T01:02:03Z", text: "new" }] : []),
+                    { date: "2026-12-27T01:02:03Z", text: "first" },
+                    { date: "2026-12-26T01:02:03Z", text: "second" },
+                  ]
+                    .filter((_, i) => action.action !== "deleteHistory" || action.index !== i)
+                    .slice(0, action.limit || undefined),
+            trash: options.trash ?? (deleted && !options.purged?.() ? [dev] : []),
             preview: "",
             commands: [],
             providers: {},
@@ -74,14 +371,129 @@ async function loggedIn(pending = false) {
   await app.waitFor("Connect to local service");
   await app.type("text:Access code", "fixture");
   await app.press("Connect to local service");
-  await app.waitFor("label:Dev");
+  await app.waitFor(options.deleted ? "label:Team" : "label:Dev");
   return { app, requests };
+}
+test("disconnect ignores an outstanding sync", async () => {
+  const { app, requests } = await loggedIn(false, false, { syncDelay: 500 });
+  await app.keyboard.press("mod+,");
+  await app.press("label:Sync");
+  await app.waitUntil(() => requests.length === 2);
+  await app.press("label:Disconnect");
+  await app.waitFor("Connect to local service");
+  await new Promise<void>((resolve) => setTimeout(resolve, 600));
+  expect(app.shows("label:Dev")).toBe(false);
+  await app.waitFor("Connect to local service");
+});
+test("reconnecting does not wait for an old sync or release a new save", async () => {
+  const old = responseGate(),
+    current = responseGate();
+  const { app, requests } = await loggedIn(false, false, {
+    hold: (action, count) =>
+      count === 2 ? old.waiting : action === "toggle" ? current.waiting : undefined,
+  });
+  await app.keyboard.press("mod+,");
+  await app.press("label:Sync");
+  await app.waitUntil(() => requests.length === 2);
+  await app.press("label:Disconnect");
+  await app.type("text:Access code", "fixture");
+  await app.press("Connect to local service");
+  await app.waitFor("label:Dev");
+  await app.press("label:Dev");
+  await app.waitUntil(() => requests.length === 4);
+  old.release();
+  await app.wait(150);
+  await app.press("label:Sync");
+  expect(requests.length).toBe(4);
+  current.release();
+  await app.waitFor("Saved");
+});
+test("shared folder disclosure hides descendants without toggling them", async () => {
+  const { app, requests } = await loggedIn(false, false, {
+    extra: [
+      {
+        id: "folder",
+        type: "folder",
+        title: "Folder",
+        on: false,
+        children: [{ id: "inside", type: "local", title: "Inside", on: false }],
+      },
+    ],
+  });
+  await app.waitFor("text:Inside");
+  await app.press("label:Collapse");
+  await app.waitFor("label:Expand");
+  expect(app.shows("text:Inside")).toBe(false);
+  await app.press("label:Expand");
+  await app.waitFor("text:Inside");
+  expect(requests.length).toBe(1);
+});
+test("overwrite requires explicit confirmation after cancelling a switch", async () => {
+  const { app, requests } = await loggedIn(false, false, { overwrite: true });
+  await app.press("label:Dev");
+  await app.waitFor("label:Confirm");
+  await app.press("label:Cancel");
+  await app.press("label:Dev");
+  await app.waitFor("label:Confirm");
+  expect(requests.length).toBe(1);
+  await app.press("label:Confirm");
+  await app.waitFor("Saved");
+  expect(requests[1]).toMatchObject({
+    action: "toggle",
+    confirm: true,
+    id: "1",
+  });
+});
+for (const batch of [true, false]) {
+  test("disconnected refresh never reports profiles or continues, batch: " + batch, async () => {
+    const gate = responseGate();
+    const { app, requests } = await loggedIn(false, false, {
+      extra: [
+        {
+          id: "4",
+          type: "remote",
+          title: "Private",
+          url: "https://example.test",
+          on: false,
+        },
+      ],
+      hold: (action) => (action === "refresh" ? gate.waiting : undefined),
+    });
+    if (batch) {
+      await app.press("label:Details");
+      await app.press("label:Refresh all");
+      await app.press("label:Settings and backups");
+    } else {
+      await app.rightClick("text:Team");
+      await app.press("text:Edit");
+      await app.press("Save profile");
+      await app.waitFor("Saved");
+      await app.keyboard.press("mod+,");
+    }
+    await app.waitUntil(() => requests.length === (batch ? 2 : 3));
+    await app.press("label:Disconnect");
+    if (!batch) {
+      await app.type("text:Access code", "fixture");
+      await app.press("Connect to local service");
+      await app.waitFor("label:Dev");
+    }
+    const count = requests.length;
+    gate.release();
+    await app.wait(150);
+    expect(requests.length).toBe(count);
+    expect(app.shows("id:message-toast")).toBe(false);
+  });
 }
 test("web sends the requested switch state and revision", async () => {
   const { app, requests } = await loggedIn();
   await app.press("label:Dev");
   await app.waitFor("Saved");
-  expect(requests[1]).toMatchObject({ action: "toggle", id: "1", on: true, rev: 2 });
+  expect(requests[1]).toMatchObject({
+    action: "toggle",
+    id: "1",
+    on: true,
+    rev: 2,
+  });
 });
 
 test("toast and message history leave the workspace and form size unchanged", async () => {
@@ -120,7 +532,11 @@ test("interrupted writes can be inspected and reopened without changing the edit
   await app.press("label:Recover system hosts");
   await app.waitFor("text:Recover system hosts");
   await app.press("Restore previous content");
-  expect(requests[1]).toMatchObject({ action: "restorePending", rev: 2, pendingId: "journal-1" });
+  expect(requests[1]).toMatchObject({
+    action: "restorePending",
+    rev: 2,
+    pendingId: "journal-1",
+  });
 });
 test("hover exposes edit and the menu edits the pointed profile without switching it", async () => {
   const { app, requests } = await loggedIn();
@@ -132,7 +548,11 @@ test("hover exposes edit and the menu edits the pointed profile without switchin
   await app.waitFor("Edit profile");
   await app.press("Save profile");
   await app.waitFor("text:::1 dev.test");
-  expect(requests[1]).toMatchObject({ action: "update", id: "1", title: "Dev" });
+  expect(requests[1]).toMatchObject({
+    action: "update",
+    id: "1",
+    title: "Dev",
+  });
 });
 test("profile menus target the clicked row and only refresh subscriptions", async () => {
   const { app, requests } = await loggedIn();
@@ -147,6 +567,118 @@ test("profile menus target the clicked row and only refresh subscriptions", asyn
   await app.press("Refresh");
   await app.waitFor("Saved");
   expect(requests[2]).toMatchObject({ action: "refresh", id: "2" });
+});
+
+test("reserved view names remain editable profile IDs with independent content", async () => {
+  const names = ["system", "preview", "history"];
+  const { app } = await loggedIn(false, false, {
+    extra: names.map((id) => ({
+      id,
+      title: "Local " + id,
+      type: "local",
+      on: false,
+    })),
+  });
+  await app.waitFor("Read only");
+  for (const id of names) {
+    await app.press("text:Local " + id);
+    await app.waitFor("text:::1 " + id + ".test");
+    await app.press("text:System hosts");
+    await app.waitFor("Read only");
+    expect(app.texts().includes("::1 " + id + ".test")).toBe(false);
+  }
+});
+
+test("object prototype names are ordinary profile IDs in draft batches", async () => {
+  const ids = ["constructor", "toString", "__proto__"];
+  const { app, requests } = await loggedIn(false, false, {
+    extra: ids.map((id) => ({
+      id,
+      title: "Local " + id,
+      type: "local",
+      on: false,
+    })),
+    storage: {
+      [draftStorageKey("one", "__proto__")]: JSON.stringify({
+        id: "__proto__",
+        base: "::1 __proto__.test",
+        text: "changed",
+      }),
+    },
+  });
+  await app.press("label:Dev");
+  await app.waitUntil(() => requests.length === 2);
+  expect(requests[1]).toMatchObject({
+    action: "toggle",
+    drafts: [{ id: "__proto__", text: "changed" }],
+  });
+  await app.waitUntil(() => app.storage()[draftStorageKey("one", "__proto__")] === undefined);
+});
+
+test("context refresh processes only selected subscriptions despite a failure", async () => {
+  const { app, requests } = await loggedIn(false, false, {
+    errorCode: "invalid_subscription",
+    extra: ["3", "4"].map((id) => ({
+      id,
+      title: "Remote " + id,
+      type: "remote",
+      on: false,
+    })),
+  });
+  await app.press("text:Remote 3");
+  await app.keyboard.down("ctrl");
+  await app.press("text:Team");
+  await app.keyboard.up("ctrl");
+  await app.rightClick("text:Team");
+  await app.press("Refresh");
+  await app.waitUntil(() => requests.length === 3);
+  expect(requests.slice(1)).toMatchObject([
+    { action: "refresh", id: "3" },
+    { action: "refresh", id: "2" },
+  ]);
+});
+
+test("sync removes drafts only after permanent removal, including unopened profiles", async () => {
+  const here = draftStorageKey("one", "1"),
+    other = draftStorageKey("two", "1");
+  const raw = JSON.stringify({ id: "1", base: "::1 dev.test", text: "edit" });
+  let removed = false;
+  const { app } = await loggedIn(false, false, {
+    deleted: true,
+    purged: () => removed,
+    storage: { [here]: raw, [other]: raw },
+  });
+  expect(app.storage()[here]).toBe(raw);
+  removed = true;
+  await app.press("label:Sync");
+  await app.waitUntil(() => app.storage()[here] === undefined);
+  expect(app.storage()[other]).toBe(raw);
+});
+
+test("a second tab's newer draft survives acknowledgement and another reload", async () => {
+  const k = draftStorageKey("one", "1");
+  const v1 = { id: "1", text: "first", base: "saved" };
+  const pending = { ...v1, pending: v1.text };
+  const shared = memoryStorage(new Map([[k, JSON.stringify(v1)]]), () => {});
+  const a = createDraftStore(shared),
+    b = createDraftStore(shared);
+  await a.update(k, (raw) =>
+    sameDraft(parseDraft(raw, "1"), v1) ? JSON.stringify(pending) : undefined,
+  );
+  const v2 = { ...pending, text: "second" };
+  await b.update(k, () => JSON.stringify(v2));
+  await a.update(k, (raw) => acknowledgeDraft(raw, v1, pending));
+  expect(await b.get(k)).toBe(JSON.stringify(v2));
+  const { app } = await loggedIn(false, false, {
+    content: "first",
+    storage: { [k]: (await b.get(k))! },
+  });
+  await app.press("text:Dev");
+  await app.waitFor("text:second");
+  expect(JSON.parse(app.storage()[k])).toMatchObject({
+    base: "first",
+    text: "second",
+  });
 });
 
 test("removing active rows skips folder children and prefers the following profile", () => {
@@ -164,7 +696,7 @@ test("removing active rows skips folder children and prefers the following profi
   expect(afterTrash(rows, ["F"], "B")).toBe("C");
   expect(afterTrash(rows, ["F", "C"], "F")).toBe("A");
   expect(afterTrash(rows, ["F"], "A")).toBe(undefined);
-  expect(afterTrash(rows, ["F", "C", "A"], "C")).toBe("system");
+  expect(afterTrash(rows, ["F", "C", "A"], "C")).toBe(null);
 });
 
 test("links require a hosts comment and exclude trailing punctuation", () => {
@@ -173,3 +705,2093 @@ test("links require a hosts comment and exclude trailing punctuation", () => {
   ]);
   expect(commentLinks("::1 host ; https://outside.test/")).toEqual([]);
 });
+
+test("partial import removes dependent groups and reselects dependencies", () => {
+  const folder: Item = {
+    id: "f",
+    type: "folder",
+    title: "F",
+    on: false,
+    children: [
+      { id: "a", title: "A", on: false, type: "local" },
+      { id: "b", title: "B", on: false, type: "local" },
+      { id: "g", title: "G", on: false, type: "group", include: ["a"] },
+    ],
+  };
+  const rows = flatten([folder]);
+  expect(selectImports(rows, leaves(folder), rows[1], false)).toEqual(["b"]);
+  expect(selectImports(rows, [], rows[3], true)).toEqual(["a", "g"]);
+});
+test("global search addresses individual occurrences and always replaces literally", () => {
+  const text = "aa aa\naa";
+  const index = searchIndex(
+    flatten([{ id: "a", type: "local", title: "A", on: false }]),
+    { a: text },
+    /(aa)/g,
+  ).next();
+  if (!index.done) throw Error("unexpected yield");
+  const hits = Array.from({ length: index.value.hits.length }, (_, i) => index.value.hits.at(i));
+  expect(hits.map((h) => h.anchor)).toEqual([
+    { line: 0, column: 0 },
+    { line: 0, column: 3 },
+    { line: 1, column: 0 },
+  ]);
+  expect(replaceAt(text, /(aa)/g, "[$1]", hits[1].index)).toBe("aa [$1]\naa");
+  expect(replaceAt(text, /aa/g, "$1")).toBe("$1 $1\n$1");
+});
+test("comment ranges deduplicate lines and omit the end at column zero", () => {
+  const at = (line: number) => ({ line, column: 0 });
+  const edits = lineEdits("  # a\n# b\nc", [
+    { anchor: at(2), head: at(0) },
+    { anchor: at(1), head: at(1) },
+  ]);
+  expect(edits.map((e) => [e.range.start.line, e.range.start.column, e.text])).toEqual([
+    [0, 2, ""],
+    [1, 0, ""],
+  ]);
+});
+
+test("discard can be cancelled and leaving for history applies the draft", async () => {
+  const { app, requests } = await loggedIn();
+  await app.press("text:Dev");
+  await app.waitFor("text:::1 dev.test");
+  await app.press("text:::1 dev.test");
+  await app.keyboard.press("Control+/");
+  await app.waitFor("label:Discard draft");
+  await app.press("label:Discard draft");
+  await app.waitFor("Cancel");
+  await app.press("Cancel");
+  await app.waitFor("label:Discard draft");
+  await app.press("label:History");
+  await app.waitFor("Save limit");
+  expect(requests[1]).toMatchObject({
+    action: "save",
+    drafts: [{ id: "1", text: "# ::1 dev.test" }],
+  });
+});
+
+test("preferences shortcut opens settings from the editor", async () => {
+  const { app } = await loggedIn();
+  await app.keyboard.press("mod+,");
+  await app.waitFor("Appearance");
+  expect(app.texts().includes("Save command")).toBe(false);
+  expect(app.texts().includes("Data directory")).toBe(false);
+});
+
+test("failed draft application prevents opening preferences", async () => {
+  const { app } = await loggedIn(false, true);
+  await app.press("text:Dev");
+  await app.waitFor("text:::1 dev.test");
+  await app.press("text:::1 dev.test");
+  await app.keyboard.press("mod+/");
+  await app.waitFor("label:Discard draft");
+  await app.keyboard.press("mod+,");
+  await app.waitFor("write failed");
+  expect(app.shows("label:Discard draft")).toBe(true);
+  expect(app.texts().includes("Appearance")).toBe(false);
+});
+
+for (const operation of ["clear", "trim", "delete viewed", "delete other"]) {
+  test("viewed snapshot after " + operation, async () => {
+    const { app } = await loggedIn();
+    await app.press("label:History");
+    await app.press("label:" + new Date("2026-12-26T01:02:03Z").toLocaleString());
+    await app.waitFor("text:second");
+    await app.press("label:History");
+    await app.press(
+      operation === "clear"
+        ? "Clear history"
+        : operation === "trim"
+          ? "Save limit"
+          : operation === "delete viewed"
+            ? "label:Delete >> nth=1"
+            : "label:Delete >> nth=0",
+    );
+    await app.press("label:Confirm");
+    await app.waitFor("Saved");
+    await app.press("label:Dismiss");
+    await app.press("label:Back");
+    const retained = operation === "delete other";
+    expect(app.shows("text:second")).toBe(retained);
+    expect(app.shows("label:New from snapshot")).toBe(retained);
+  });
+}
+for (const network of [false, true]) {
+  const panel = network ? "label:Settings and backups" : "label:History";
+  const field = network ? "text:http://old.test" : "id:history-limit";
+  const save = network ? "Save network settings" : "Save limit";
+  const edit = network ? "http://edited.test" : "53";
+  test("returning during a save shows the committed " + edit, async () => {
+    const gate = responseGate();
+    const { app, requests } = await loggedIn(false, false, {
+      hold: (action) => (action === (network ? "network" : "recording") ? gate.waiting : undefined),
+    });
+    await app.press(panel);
+    await app.type(field, " ");
+    await app.keyboard.press("mod+a");
+    await app.type(field, edit);
+    await app.press(save);
+    await app.waitUntil(() => requests.length === 2);
+    await app.press(network ? "label:History" : "label:Settings and backups");
+    await app.press(panel);
+    gate.release();
+    await app.waitFor("Saved");
+    expect(app.shows("text:" + edit)).toBe(true);
+    await app.press(save);
+    await app.waitUntil(() => requests.length === 3);
+    expect(requests[2]).toMatchObject(network ? { proxy: edit } : { limit: 53 });
+  });
+  test("reopening the current panel keeps pending " + edit, async () => {
+    const { app } = await loggedIn(false, false, { width: network ? 1060 : 640 });
+    await app.press(panel);
+    await app.type(field, " ");
+    await app.keyboard.press("mod+a");
+    await app.type(field, edit);
+    await app.press("label:Sync");
+    await app.waitFor("label:Restore my edits");
+    if (!network) await app.press("label:Profiles");
+    await app.press(panel);
+    expect(app.shows("label:Restore my edits")).toBe(true);
+    if (network) await app.keyboard.press("mod+,");
+    await app.press("label:Restore my edits");
+    expect(app.shows("text:" + edit)).toBe(true);
+  });
+  test("normalized setting stays saved for " + (network ? "proxy" : "limit"), async () => {
+    const { app, requests } = await loggedIn();
+    await app.press(panel);
+    await app.type(field, " ");
+    if (!network) {
+      await app.keyboard.press("mod+a");
+      await app.type(field, "005");
+    }
+    await app.press(save);
+    await app.waitFor("Saved");
+    expect(requests[1]).toMatchObject(network ? { proxy: "http://old.test " } : { limit: 5 });
+    await app.waitFor(network ? "text:http://old.test" : "text:5");
+    await app.press("label:Sync");
+    await app.waitFor("Success");
+    expect(app.shows("label:Restore my edits")).toBe(false);
+  });
+}
+test("normalizing a saved proxy preserves later typing", async () => {
+  const gate = responseGate();
+  const { app, requests } = await loggedIn(false, false, {
+    hold: (action) => (action === "network" ? gate.waiting : undefined),
+  });
+  await app.press("label:Settings and backups");
+  await app.type("text:http://old.test", " ");
+  await app.press("Save network settings");
+  await app.waitUntil(() => requests.length === 2);
+  await app.type("text:http://old.test", "later");
+  gate.release();
+  await app.waitFor("Saved");
+  await app.waitFor("text:http://old.test later");
+});
+test("reconnecting to the same directory forgets a deleted snapshot", async () => {
+  let deleted = false;
+  const { app } = await loggedIn(false, false, { emptyHistory: () => deleted });
+  await app.press("label:History");
+  await app.press("label:" + new Date("2026-12-27T01:02:03Z").toLocaleString());
+  await app.waitFor("text:first");
+  await app.press("label:Settings and backups");
+  await app.press("label:Disconnect");
+  deleted = true;
+  await app.type("text:Access code", "fixture");
+  await app.press("Connect to local service");
+  await app.waitFor("label:Dev");
+  expect(app.shows("text:first")).toBe(false);
+  expect(app.shows("text:Snapshot")).toBe(false);
+  await app.press("label:History");
+  expect(app.shows("label:2026-12-27T01:02:03Z")).toBe(false);
+});
+test("history deletion confirms the exact selection and cancellation sends nothing", async () => {
+  const { app, requests } = await loggedIn();
+  await app.press("label:History");
+  await app.waitFor("Save limit");
+  await app.press("label:Delete >> nth=0");
+  await app.waitFor("Delete · 1?");
+  await app.press("Cancel");
+  expect(requests.length).toBe(1);
+  await app.press("label:2026-12-27T01:02:03Z");
+  await app.press("label:2026-12-26T01:02:03Z");
+  await app.press("label:Delete · 2");
+  await app.waitFor("Delete · 2?");
+  await app.press("label:Confirm");
+  await app.waitFor("Saved");
+  expect(requests[1]).toMatchObject({
+    action: "deleteHistory",
+    indices: [0, 1],
+    confirm: true,
+    rev: 2,
+  });
+});
+
+for (const [locale, label] of [
+  ["zh-Hant", "連線至本機服務"],
+  ["ja", "ローカルサービスに接続"],
+  ["ko", "로컬 서비스에 연결"],
+]) {
+  test("localizes web sign-in for " + locale, async () => {
+    const app = await open("./App.tsx", {
+      platform: "web",
+      locale,
+      width: 900,
+      height: 700,
+    });
+    await app.waitFor(label);
+  });
+}
+
+test("global replace changes only the chosen occurrence in a profile", async () => {
+  const { app, requests } = await loggedIn();
+  await app.press("label:Find and replace");
+  await app.waitFor("Search all saved sources");
+  await app.type("text:Search all saved sources", "e");
+  await app.type("text:Replace with", "X");
+  await app.waitFor("Found 2 matches");
+  await app.press("label:Replace >> nth=1");
+  await app.waitFor("label:Confirm");
+  await app.press("label:Confirm");
+  await app.waitFor("Saved");
+  expect(requests[1]).toMatchObject({
+    action: "replace",
+    entries: { "1": "::1 dev.tXst" },
+  });
+});
+
+test("undo in flight is rebased onto the acknowledged draft and remains clickable", async () => {
+  const { app, requests } = await loggedIn(false, false, { delay: 450 });
+  await app.press("text:Dev");
+  await app.waitFor("text:::1 dev.test");
+  await app.press("text:::1 dev.test");
+  await app.keyboard.press("mod+/");
+  await app.waitFor("label:Pending");
+  await app.press("label:History");
+  await app.waitUntil(() => requests.length === 2);
+  expect(JSON.parse(app.storage()[draftStorageKey("one", "1")]).pending).toBe("# ::1 dev.test");
+  await app.press("text:# ::1 dev.test");
+  await app.keyboard.press("mod+z");
+  const draft = draftStorageKey("one", "1");
+  await app.waitUntil(
+    () => !!app.storage()[draft] && JSON.parse(app.storage()[draft]).base === "# ::1 dev.test",
+  );
+  expect(JSON.parse(app.storage()[draft]).text).toBe("::1 dev.test");
+  await app.press("label:Pending");
+  await app.waitUntil(() => requests.length === 3);
+  expect(requests[2]).toMatchObject({
+    action: "save",
+    drafts: [{ text: "::1 dev.test", base: "# ::1 dev.test" }],
+  });
+});
+test("draft storage separates directories and a damaged draft can be discarded", async () => {
+  const here = draftStorageKey("one", "1"),
+    other = draftStorageKey("two", "1");
+  const stored = JSON.stringify({
+    id: "1",
+    text: "unrelated",
+    base: "::1 dev.test",
+  });
+  const old = "draft:sandbox.hosts:1";
+  const { app } = await loggedIn(false, false, {
+    storage: { [here]: "{", [other]: stored, [old]: stored },
+  });
+  expect(app.storage()[old]).toBe(stored);
+  await app.press("text:Dev");
+  await app.waitFor("label:Discard draft");
+  await app.press("label:Discard draft");
+  await app.press("label:Confirm");
+  await app.waitUntil(() => app.storage()[here] === undefined);
+  expect(app.storage()[other]).toBe(stored);
+});
+test("only DNS subscriptions fall back to the legacy URL and explicit names win", () => {
+  const item: Item = {
+    type: "remote",
+    id: "test",
+    title: "Test",
+    on: false,
+    url: "https://Legacy.Test:443/path",
+  };
+  expect(domainNames(item)).toEqual([]);
+  expect(domainNames({ ...item, source: "domain", domains: [" BÜCHER.de "] })).toEqual([
+    "xn--bcher-kva.de",
+  ]);
+  expect(domainNames({ ...item, source: "domain", domains: ["bücher.de/path"] })).toEqual([
+    "xn--bcher-kva.de",
+  ]);
+  expect(domainNames({ ...item, source: "domain" })).toEqual(["legacy.test"]);
+  expect(domainNames({ ...item, source: "domain", domains: ["batch.test"] })).toEqual([
+    "batch.test",
+  ]);
+});
+
+test("empty DNS subscriptions do not advertise a refresh interval", async () => {
+  const { app } = await loggedIn(false, false, {
+    remote: {
+      source: "domain",
+      auto: true,
+      domains: [],
+      url: "old.test",
+      refresh_interval: 60,
+    },
+  });
+  await app.press("text:Team");
+  await app.press("label:Details");
+  await app.waitFor("Auto refresh · Disabled");
+  expect(app.texts().includes("Auto refresh · 60 s")).toBe(false);
+  expect(app.enabled("label:Refresh")).toBe(false);
+  expect(app.enabled("label:Refresh all")).toBe(false);
+});
+
+test("file refresh is desktop only and legacy DNS still permits manual refresh", async () => {
+  const file: Item = { id: "2", title: "Team", type: "remote", on: false, url: "FILE:///hosts" };
+  expect(refreshBlock(file, false)).toBe(undefined);
+  expect(refreshBlock({ ...file, source: "domain", url: "legacy.test", auto: false }, true)).toBe(
+    undefined,
+  );
+  const { app } = await loggedIn(false, false, { remote: file });
+  await app.press("text:Team");
+  await app.press("label:Details");
+  expect(app.enabled("label:Refresh")).toBe(false);
+  expect(app.enabled("label:Refresh all")).toBe(false);
+});
+
+for (const standaloneWeb of [true, false]) {
+  test("web file schedule reflects the host mode, standalone: " + standaloneWeb, async () => {
+    const { app } = await loggedIn(false, false, {
+      standaloneWeb,
+      remote: { url: "file:///hosts", auto: true, refresh_interval: 60 },
+    });
+    await app.press("text:Team");
+    await app.press("label:Details");
+    await app.waitFor("Auto refresh · " + (standaloneWeb ? "Disabled" : "60 s"));
+    expect(app.enabled("label:Refresh")).toBe(false);
+  });
+}
+
+test("web refresh all skips files and empty DNS subscriptions", async () => {
+  const { app, requests } = await loggedIn(false, false, {
+    extra: [
+      { id: "3", title: "File", type: "remote", on: false, url: "file:///hosts" },
+      {
+        id: "4",
+        title: "Empty",
+        type: "remote",
+        on: false,
+        source: "domain",
+        domains: [],
+        url: "old.test",
+      },
+    ],
+  });
+  await app.press("label:Details");
+  await app.press("label:Refresh all");
+  await app.waitFor("Desktop only · 1 · File\nEnter at least one domain. · 1 · Empty");
+  expect(requests.length).toBe(2);
+  expect(requests[1]).toMatchObject({ action: "refresh", id: "2" });
+});
+
+for (const clicked of ["Dev", "Team"]) {
+  test("mixed selection refresh from " + clicked, async () => {
+    const { app, requests } = await loggedIn();
+    await app.press("text:Dev");
+    await app.keyboard.down("ctrl");
+    await app.press("text:Team");
+    await app.keyboard.up("ctrl");
+    await app.rightClick(clicked === "Dev" ? "text:Dev >> nth=1" : "text:Team");
+    await app.press("Refresh");
+    await app.waitUntil(() => requests.length === 2);
+    expect(requests[1]).toMatchObject({ action: "refresh", id: "2" });
+  });
+}
+
+test("imported DNS details wait for a complete refresh before showing the interval", async () => {
+  const { app } = await loggedIn(false, false, {
+    imported: true,
+    remote: {
+      source: "domain",
+      domains: ["a.test", "b.test"],
+      domain_refresh_status: "partial",
+      refresh_interval: 60,
+    },
+  });
+  await app.press("text:Team");
+  await app.press("label:Details");
+  await app.waitFor("Auto refresh · Waiting for first complete refresh");
+  expect(app.texts().includes("Auto refresh · 60 s")).toBe(false);
+});
+
+test("already scheduled DNS subscriptions still show the interval on partial failure", async () => {
+  const { app } = await loggedIn(false, false, {
+    remote: {
+      source: "domain",
+      domains: ["a.test", "b.test"],
+      domain_refresh_status: "partial",
+      refresh_interval: 60,
+    },
+  });
+  await app.press("text:Team");
+  await app.press("label:Details");
+  await app.waitFor("Auto refresh · 60 s");
+});
+
+test("DNS details translate failure codes and HTTP status in the current language", async () => {
+  const codes = ["dns_timeout", "dns_network", "dns_no_ipv4", "dns_http"];
+  const domains = codes.map((_, i) => "a" + i + ".test");
+  const { app } = await loggedIn(false, false, {
+    remote: {
+      source: "domain",
+      domains,
+      domain_results: codes.map((error, i) => ({
+        domain: domains[i],
+        status: "failed",
+        ips: [],
+        error,
+        error_status: error === "dns_http" ? 503 : undefined,
+      })),
+    },
+  });
+  await app.press("text:Team");
+  await app.press("label:Details");
+  await app.waitFor("DNS query timed out. Please retry.");
+  await app.press("label:Settings and backups");
+  await app.press("label:简体中文");
+  await app.press("label:返回");
+  await app.waitFor("DNS 查询超时，请重试。");
+  await app.waitFor("DNS 请求失败，请检查网络或在设置中更换 DNS 服务商。");
+  await app.waitFor("未找到 IPv4（A）记录。");
+  await app.waitFor("DNS 服务返回 HTTP 503。");
+});
+test("a removed CA identifies the affected subscription and disables scheduled refresh", async () => {
+  const { app } = await loggedIn(false, false, {
+    remote: { ca_removed: true, auto: false, refresh_interval: 60 },
+  });
+  await app.waitFor(
+    "1 · Invalid CA removed. Review and save the subscription, then refresh manually.",
+  );
+  await app.press("text:Team");
+  await app.press("label:Details");
+  await app.waitFor("Auto refresh · Disabled");
+  expect(app.enabled("label:Refresh")).toBe(false);
+  expect(app.enabled("label:Refresh all")).toBe(false);
+});
+
+test("CA warnings identify all profiles including nested trash and disable context refresh", async () => {
+  const blocked: Item = { id: "3", title: "Blocked", type: "remote", on: false, ca_removed: true };
+  const { app } = await loggedIn(false, false, {
+    remote: { ca_removed: true },
+    extra: [blocked],
+    trash: [
+      { id: "f", title: "Folder", type: "folder", on: false, children: [{ ...blocked, id: "4" }] },
+    ],
+  });
+  await app.waitFor(
+    "3 · Invalid CA removed. Review and save the subscription, then refresh manually.",
+  );
+  await app.waitFor("Profiles · Blocked, Team");
+  await app.waitFor("Trash (restore first) · Folder / Blocked");
+  expect(app.layout("text:Trash (restore first) · Folder / Blocked")!.height > 0).toBe(true);
+  await app.rightClick("text:Team");
+  expect(app.enabled("label:Refresh")).toBe(false);
+});
+
+for (const all of [true, false]) {
+  test("refresh skips isolated subscriptions and reports them, all: " + all, async () => {
+    const { app, requests } = await loggedIn(false, false, {
+      remote: { ca_removed: true },
+      extra: [{ id: "3", title: "Working", type: "remote", on: false }],
+    });
+    if (all) {
+      await app.press("label:Details");
+      await app.press("label:Refresh all");
+    } else {
+      await app.press("text:Working");
+      await app.keyboard.down("ctrl");
+      await app.press("text:Team");
+      await app.keyboard.up("ctrl");
+      await app.rightClick("text:Team");
+      await app.press("Refresh");
+    }
+    await app.waitFor("Skipped due to invalid CA · 1 · Team");
+    expect(requests.length).toBe(2);
+    expect(requests[1]).toMatchObject({ action: "refresh", id: "3" });
+  });
+}
+test("legacy domain details show the normalized name and DNS failure without a domains array", async () => {
+  const { app } = await loggedIn(false, false, { legacyDomain: true });
+  await app.press("text:Team");
+  await app.press("label:Details");
+  await app.waitFor("legacy.test · Failed");
+  await app.waitFor("DNS service returned HTTP 503.");
+});
+
+for (const [url, domains, expected] of [
+  ["old.test", [], []],
+  ["example.org:443/path", undefined, ["example.org"]],
+  ["https://bücher.de/path", undefined, ["xn--bcher-kva.de"]],
+] as const) {
+  test("editing preserves the DNS target for " + url, async () => {
+    const { app, requests } = await loggedIn(false, false, {
+      imported: true,
+      remote: {
+        source: "domain",
+        url,
+        domains: domains ? [...domains] : undefined,
+      },
+    });
+    await app.rightClick("text:Team");
+    await app.press("text:Edit");
+    await app.waitFor("Save profile");
+    await app.press("Save profile");
+    await app.waitFor("Saved");
+    expect(requests[1]).toMatchObject({
+      action: "update",
+      domains: expected,
+      url: expected[0] ?? "",
+    });
+  });
+}
+
+for (const url of [
+  "https://example.test:bad/path",
+  "https://first.test/ https://second.test",
+  "https://first.test\\@second.test/path",
+  "file://first.test/path",
+]) {
+  test("invalid DNS input stays editable: " + url, async () => {
+    const { app, requests } = await loggedIn(false, false, {
+      imported: true,
+      remote: { source: "domain", url },
+    });
+    await app.rightClick("text:Team");
+    await app.press("text:Edit");
+    await app.waitFor("Save profile");
+    await app.press("Save profile");
+    await app.waitFor("Line 1 is not a valid domain: " + url);
+    await app.waitFor("text:" + url);
+    expect(requests.length).toBe(1);
+  });
+}
+test("private keys stay out of remote profile requests", async () => {
+  const { app, requests } = await loggedIn();
+  await app.rightClick("text:Team");
+  await app.press("text:Edit");
+  await app.type("text:Custom CA certificate (PEM, optional)", "-----BEGIN PRIVATE KEY-----");
+  await app.press("Save profile");
+  await app.waitFor("Enter PEM-encoded public certificates only, without private keys.");
+  expect(requests.length).toBe(1);
+  expect(app.shows("Save profile")).toBe(true);
+});
+for (const backToUrl of [false, true]) {
+  test(
+    backToUrl
+      ? "temporary DNS selection keeps URL certificate settings"
+      : "saving as DNS drops URL certificate settings",
+    async () => {
+      const { app, requests } = await loggedIn(false, false, {
+        imported: true,
+        remote: {
+          source: "url",
+          url: "https://old.test",
+          custom_ca_pem: "old",
+          ignore_certificate_errors: true,
+        },
+      });
+      await app.rightClick("text:Team");
+      await app.press("text:Edit");
+      await app.press("DNS lookup");
+      if (backToUrl) await app.press("Subscription URL");
+      else await app.type("text:One domain or URL per line, up to 100", "new.test");
+      await app.press("Save profile");
+      await app.waitFor("Saved");
+      expect(requests[1]).toMatchObject({
+        source: backToUrl ? "url" : "domain",
+        url: backToUrl ? "https://old.test" : "new.test",
+        custom_ca_pem: backToUrl ? "old" : "",
+        ignore_certificate_errors: backToUrl,
+      });
+    },
+  );
+}
+
+test("DNS batch reports all bad lines, duplicate and normalized counts", async () => {
+  const { app, requests } = await loggedIn(false, false, {
+    imported: true,
+    remote: { source: "domain", domains: [] },
+  });
+  await app.rightClick("text:Team");
+  await app.press("text:Edit");
+  await app.type(
+    "text:One domain or URL per line, up to 100",
+    "First.test\nbad name\n\nfirst.test\nfile://bad.test\nhttps://new.test/path",
+  );
+  await app.press("Save profile");
+  await app.waitFor("Line 2 is not a valid domain: bad name");
+  await app.waitFor("Line 5 is not a valid domain: file://bad.test");
+  await app.waitFor("1 duplicates merged");
+  await app.waitFor("2 entries normalized");
+  expect(requests.length).toBe(1);
+});
+
+test("DNS batch accepts 100 unique names plus duplicates and updates the compatibility URL", async () => {
+  const domains = Array.from({ length: 100 }, (_, i) => "host" + i + ".test");
+  const { app, requests } = await loggedIn(false, false, {
+    imported: true,
+    remote: {
+      source: "domain",
+      url: "old.test",
+      domains: [...domains, "HOST0.TEST"],
+    },
+  });
+  await app.rightClick("text:Team");
+  await app.press("text:Edit");
+  await app.press("Save profile");
+  await app.waitFor("Saved");
+  expect(requests[1]).toMatchObject({
+    action: "update",
+    domains,
+    url: "host0.test",
+  });
+});
+
+test("DNS batch limit counts unique names", async () => {
+  const domains = Array.from({ length: 101 }, (_, i) => "host" + i + ".test");
+  const { app, requests } = await loggedIn(false, false, {
+    imported: true,
+    remote: { source: "domain", domains },
+  });
+  await app.rightClick("text:Team");
+  await app.press("text:Edit");
+  await app.press("Save profile");
+  await app.waitFor("At most 100 unique domains are allowed. Remove some domains before saving.");
+  expect(requests.length).toBe(1);
+});
+
+test("DNS targets normalize and deduplicate supported forms", () => {
+  const domains = [
+    " FIRST.test ",
+    "first.test",
+    "example.org.",
+    "example.org/path",
+    "example.org:443/path",
+    "https://example.org./path",
+    "ftp://example.org/file",
+    "ws://example.org/path",
+    "wss://example.org",
+    "http://user:pass@example.org:8080/a/b",
+  ];
+  expect(
+    domainNames({
+      source: "domain",
+      domains,
+      type: "remote",
+      id: "1",
+      title: "DNS",
+      on: false,
+    }),
+  ).toEqual(["first.test", "example.org"]);
+});
+test("DNS details show the first normalized cache record only once", async () => {
+  const { app } = await loggedIn(false, false, {
+    remote: {
+      source: "domain",
+      domains: [" BÜCHER.de ", "xn--bcher-kva.de"],
+      domain_results: [
+        { domain: "BÜCHER.de", status: "resolved", ips: ["192.0.2.1"] },
+        { domain: "xn--bcher-kva.de", status: "resolved", ips: ["192.0.2.2"] },
+      ],
+    },
+  });
+  await app.press("text:Team");
+  await app.press("label:Details");
+  await app.waitFor("192.0.2.1");
+  expect(app.texts().filter((t) => t === "192.0.2.1").length).toBe(1);
+  expect(app.texts().includes("192.0.2.2")).toBe(false);
+});
+
+test("legacy DNS details display the migrated address as cached", async () => {
+  const { app } = await loggedIn(false, false, {
+    remote: {
+      source: "domain",
+      url: "old.test",
+      domain_results: [{ domain: "old.test", status: "stale", ips: ["192.0.2.5"] }],
+    },
+  });
+  await app.press("text:Team");
+  await app.press("label:Details");
+  await app.waitFor("old.test · Using cached addresses");
+  await app.waitFor("192.0.2.5");
+  await app.press("label:Settings and backups");
+  await app.press("label:简体中文");
+  await app.press("label:返回");
+  await app.waitFor("old.test · 沿用缓存");
+});
+
+test("stale DNS addresses with a failed attempt include the reason", async () => {
+  const { app } = await loggedIn(false, false, {
+    remote: {
+      source: "domain",
+      domains: ["cached.test"],
+      domain_results: [
+        { domain: "cached.test", status: "stale", ips: ["192.0.2.1"], error: "dns_timeout" },
+      ],
+    },
+  });
+  await app.press("text:Team");
+  await app.press("label:Details");
+  await app.waitFor("cached.test · Lookup failed, using cached addresses");
+  await app.waitFor("192.0.2.1 · DNS query timed out. Please retry.");
+});
+
+test("DNS details match mixed case and whitespace on both sides", async () => {
+  const { app } = await loggedIn(false, false, {
+    remote: {
+      source: "domain",
+      domains: ["  Legacy.Test "],
+      domain_results: [
+        {
+          domain: " legacy.TEST ",
+          status: "failed",
+          ips: [],
+          error: "dns_status",
+          error_status: 3,
+        },
+      ],
+    },
+  });
+  await app.press("text:Team");
+  await app.press("label:Details");
+  await app.waitFor("legacy.test · Failed");
+  await app.waitFor("DNS server returned status 3.");
+});
+
+for (const url of [
+  " file:///tmp/rules",
+  "file:///tmp/rules ",
+  "file:///C:/Folder /rules",
+  "FILE:///tmp/My Rules",
+  "file:///tmp/rules%20",
+  "file:///tmp/规则",
+  "file:///tmp/规则\u3000A",
+  "file:///tmp/规则\u3000",
+]) {
+  test("renaming a file subscription preserves its target " + JSON.stringify(url), async () => {
+    const { app, requests } = await loggedIn(false, false, {
+      imported: true,
+      remote: { source: "url", url },
+    });
+    await app.rightClick("text:Team");
+    await app.press("text:Edit");
+    await app.type("text:Team", "Renamed");
+    await app.press("Save profile");
+    if (url.includes(" ")) {
+      const error = "Invalid or ambiguous file URL. Rename the file or correct the URL.";
+      await app.waitFor(url.includes("My Rules") ? error + " · ␠ → %20" : error);
+      expect(app.shows("Save profile")).toBe(true);
+      expect(requests.length).toBe(1);
+    } else {
+      await app.waitFor("Saved");
+      expect(requests[1]).toMatchObject({ action: "update", url });
+    }
+  });
+}
+
+test("editing an imported remote does not send refresh", async () => {
+  const { app, requests } = await loggedIn(false, false, { imported: true });
+  await app.rightClick("text:Team");
+  await app.press("text:Edit");
+  await app.waitFor("Save profile");
+  await app.press("Save profile");
+  await app.waitFor("Saved");
+  expect(requests.length).toBe(2);
+  expect(requests[1]).toMatchObject({ action: "update", id: "2" });
+});
+test("history recording is independent of unapplied retention settings", async () => {
+  const { app, requests } = await loggedIn();
+  await app.press("label:History");
+  await app.press("label:Record history");
+  await app.waitFor("Saved");
+  expect(requests[1]).toMatchObject({ action: "recording", disabled: true });
+  expect("limit" in (requests[1] as object)).toBe(false);
+});
+test("retention confirmation keeps the requested limit across edits during a conflict", async () => {
+  const { app, requests } = await loggedIn(false, false, {
+    conflict: true,
+    delay: 450,
+  });
+  await app.press("label:History");
+  await app.type("id:history-limit", " ");
+  await app.keyboard.press("mod+a");
+  await app.type("id:history-limit", "2");
+  await app.press("Save limit");
+  await app.waitUntil(() => requests.length === 2);
+  await app.type("id:history-limit", " ");
+  await app.keyboard.press("mod+a");
+  await app.type("id:history-limit", "1");
+  await app.waitUntil(() => app.texts().some((text) => text.includes("Trim history · Delete 1?")));
+  await app.press("label:Confirm");
+  await app.waitFor("Saved");
+  await app.waitFor("text:1");
+  expect(requests[3]).toMatchObject({
+    action: "recording",
+    rev: 3,
+    limit: 2,
+    confirm: true,
+    trimCount: 1,
+  });
+});
+test("retention conflict asks again with the current removal count", async () => {
+  const { app, requests } = await loggedIn(false, false, { conflict: true });
+  await app.press("label:History");
+  await app.press("Save limit");
+  await app.waitFor("Save limit 1\nTrim history · Delete 1?");
+  await app.press("label:Confirm");
+  await app.waitUntil(() => app.texts().some((text) => text.includes("Trim history · Delete 2?")));
+  await app.press("label:Confirm");
+  await app.waitFor("Saved");
+  expect(requests[3]).toMatchObject({
+    action: "recording",
+    rev: 3,
+    limit: 1,
+    confirm: true,
+  });
+});
+test("links retain IPv6 and balanced parentheses", () => {
+  expect(
+    commentLinks("# https://example.com，https://example.org。结束").map((l) => l.url),
+  ).toEqual(["https://example.com", "https://example.org"]);
+  expect(
+    commentLinks("# http://[::1] (https://example.test/wiki/Foo_(bar)).").map((l) => l.url),
+  ).toEqual(["http://[::1]", "https://example.test/wiki/Foo_(bar)"]);
+});
+test("search index yields, locates distant matches and handles empty regex matches", () => {
+  const rows = flatten([{ type: "local", title: "A", id: "a", on: false }]);
+  const scan = searchIndex(rows, { a: "x\n".repeat(5000) }, /(?=x)/g);
+  expect(scan.next().done).toBe(false);
+  let result = scan.next();
+  while (!result.done) result = scan.next();
+  expect(result.value.hits.length).toBe(5000);
+  expect(result.value.hits.at(4876).anchor).toEqual({ line: 4876, column: 0 });
+});
+test("leaving search remembers query and flags without opening a hit", async () => {
+  const { app } = await loggedIn(false, false, {
+    storage: { queries: '["old"]' },
+  });
+  await app.press("label:Find and replace");
+  await app.waitFor("label:old");
+  await app.press("label:Regex");
+  await app.press("label:Match case");
+  await app.type("text:Search all saved sources", "DEV");
+  await app.press("label:Back");
+  await app.waitUntil(() => JSON.parse(app.storage()["queries:one"])[0].value === "DEV");
+  expect(JSON.parse(app.storage()["queries:one"])).toEqual([
+    { value: "DEV", regex: true, caseSensitive: false },
+    { value: "old", regex: false, caseSensitive: true },
+  ]);
+  expect(JSON.parse(app.storage().searchOptions)).toEqual({
+    regex: true,
+    caseSensitive: false,
+  });
+});
+
+test("global results mount only nearby rows for a dense file", async () => {
+  const { app } = await loggedIn(false, false, {
+    content: "example.test\n".repeat(12000),
+  });
+  await app.press("label:Find and replace");
+  await app.type("text:Search all saved sources", "example");
+  await app.waitFor("Found 12000 matches");
+  await app.waitFor("Dev · 1:1");
+  expect(app.texts().filter((s) => s.startsWith("Dev · ")).length < 100).toBe(true);
+});
+function testBackup(text: string) {
+  return {
+    format: "switchhosts-backup",
+    version: [5, 0, 0, 0],
+    schemaVersion: 1,
+    manifest: {
+      format: "switchhosts-data",
+      schemaVersion: 1,
+      root: [
+        { id: "d", type: "local", title: "Dependency" },
+        { id: "g", type: "group", title: "Dependent", include: ["d"] },
+        { id: "u", type: "local", title: "Unrelated" },
+      ],
+    },
+    entries: { d: text, u: "::1 b" },
+  };
+}
+
+test("preview matches an empty entry but not its group", async () => {
+  const { app } = await loggedIn(false, false, { content: "" });
+  await app.keyboard.press("mod+,");
+  await app.type("id:backup-json", JSON.stringify(testBackup("")));
+  await app.press("label:Preview import");
+  await app.waitFor("label:Dependency");
+  expect(app.texts().filter((text) => text === "Same content").length).toBe(1);
+});
+
+for (const [action, edit] of [
+  ["Fetch backup", "none"],
+  ["Fetch backup", "url"],
+  ["Fetch backup", "json"],
+  ["Export", "json"],
+]) {
+  test("late backup response: " + action + ", changed field " + edit, async () => {
+    const { app, requests } = await loggedIn(false, false, { delay: 350 });
+    const original = testBackup("::1 original");
+    const pasted = testBackup("::1 pasted");
+    await app.keyboard.press("mod+,");
+    if (edit !== "json") await app.type("id:backup-json", JSON.stringify(original));
+    await app.type("id:backup-url", "https://example.test/remote.json");
+    await app.press("label:" + action);
+    await app.waitUntil(() => requests.length === 2);
+    if (edit === "url") await app.type("id:backup-url", "?new");
+    if (edit === "json") await app.type("id:backup-json", JSON.stringify(pasted));
+    await new Promise<void>((resolve) => setTimeout(resolve, 450));
+    await app.press("label:Preview import");
+    await app.waitFor("label:Dependency");
+    const expected =
+      edit === "json" ? pasted : edit === "url" ? original : testBackup("::1 fetched");
+    expect(requests[2]).toMatchObject({
+      action: "preview",
+      backup: expected,
+    });
+    await app.press("label:Merge import");
+    await app.waitUntil(() => requests.length === 4);
+    expect(requests[3]).toMatchObject({
+      action: "import",
+      backup: expected,
+      folder: edit === "none" ? "remote" : "import",
+    });
+  });
+}
+
+for (const replace of [false, true]) {
+  test(
+    "editing the backup invalidates an in-flight preview for " + (replace ? "replace" : "merge"),
+    async () => {
+      const { app, requests } = await loggedIn(false, false, { delay: 500 });
+      const original = testBackup("::1 a");
+      const changed = {
+        ...original,
+        entries: { d: "::1 different", u: "::1 b" },
+      };
+      await app.keyboard.press("mod+,");
+      await app.type("id:backup-json", JSON.stringify(original));
+      await app.press("label:Preview import");
+      await app.waitUntil(() => requests.length === 2);
+      await app.type("id:backup-json", " ");
+      await app.keyboard.press("mod+a");
+      await app.type("id:backup-json", JSON.stringify(changed));
+      await app.waitFor("Backup input changed. Preview again.");
+      expect(app.texts().includes("Merge import")).toBe(false);
+      await app.press("label:Preview import");
+      await app.waitFor("label:Dependency");
+      if (replace) {
+        await app.press("label:Replace all profiles");
+        await app.press("label:Replace with import");
+        await app.press("label:Confirm");
+      } else await app.press("label:Merge import");
+      await app.waitUntil(() => requests.length === 4);
+      expect(requests[1]).toMatchObject({
+        action: "preview",
+        backup: original,
+      });
+      expect(requests[2]).toMatchObject({ action: "preview", backup: changed });
+      expect(requests[3]).toMatchObject({
+        action: "import",
+        backup: changed,
+        replace,
+      });
+    },
+  );
+}
+
+test("import requires opt-in for the exact missing group members shown", async () => {
+  const { app, requests } = await loggedIn(false, false, {
+    missing: [["g", "gone"]],
+  });
+  await app.keyboard.press("mod+,");
+  await app.type("text:Paste backup JSON", "{}");
+  await app.press("label:Preview import");
+  await app.waitFor("Dependent · g → gone");
+  expect(requests.length).toBe(2);
+  await app.press("label:Skip missing group members");
+  await app.press("label:Merge import");
+  await app.waitFor("Saved");
+  expect(requests[2]).toMatchObject({
+    action: "import",
+    skipMissing: [["g", "gone"]],
+  });
+});
+
+test("preview defaults to a new folder and explains removed groups", async () => {
+  const { app, requests } = await loggedIn();
+  await app.keyboard.press("mod+,");
+  await app.type("text:Paste backup JSON", "{}");
+  await app.press("label:Preview import");
+  await app.waitFor("label:Dependency");
+  await app.press("label:Clear selection");
+  await app.waitFor("Select profiles to import");
+  await app.press("label:Select all");
+  await app.press("label:Dependency >> nth=0");
+  await app.waitFor("Dependent groups were also deselected.");
+  await app.press("label:Merge import");
+  await app.waitFor("Saved");
+  expect(requests[2]).toMatchObject({
+    action: "import",
+    selection: ["u"],
+    folder: "import",
+  });
+});
+
+for (const [code, message] of [
+  ["no access: pkexec denied", "No permission to write to the Hosts file."],
+  ["subscription_too_large", "Subscription exceeds 32 MiB"],
+  ["destination_exists", "The destination already contains data"],
+]) {
+  test("localizes service error " + code, async () => {
+    const { app } = await loggedIn(false, false, { errorCode: code });
+    await app.rightClick("text:Team");
+    await app.press("text:Refresh");
+    await app.waitFor(message);
+  });
+}
+
+for (const transition of ["reconnect", "switch"]) {
+  test("backup and URL cleared after " + transition, async () => {
+    let scope = "one";
+    const { app, requests } = await loggedIn(false, false, {
+      scope: () => scope,
+    });
+    await app.keyboard.press("mod+,");
+    await app.press("label:Refresh on startup");
+    await app.type("id:backup-url", "https://private.test/data");
+    await app.press("label:Export");
+    await app.waitUntil(() => requests.length === 2);
+    await app.press("label:Preview import");
+    await app.waitFor("label:Dependency");
+    await app.press("label:Settings and backups");
+    if (transition === "reconnect") {
+      await app.press("label:Disconnect");
+      await app.type("text:Access code", "fixture");
+      await app.press("Connect to local service");
+      await app.waitFor("label:Dev");
+      await app.keyboard.press("mod+,");
+    } else {
+      scope = "two";
+      await app.press("label:Sync");
+      await app.waitFor("Success");
+    }
+    expect(app.shows("label:Restore my edits")).toBe(false);
+    await app.waitFor("text:Backup URL");
+    await app.waitFor("text:Paste backup JSON");
+    await app.press("label:Preview import");
+    expect(requests.length).toBe(4);
+    expect(app.shows("label:Dependency")).toBe(false);
+  });
+}
+test("legacy draft recovery is explicit and leaves the original intact", async () => {
+  const k = "draft:sandbox.hosts:1";
+  const raw = JSON.stringify({
+    id: "1",
+    base: "::1 dev.test",
+    text: "::1 recovered",
+  });
+  const { app } = await loggedIn(false, false, { storage: { [k]: raw } });
+  await app.press("label:Settings and backups");
+  await app.press("label:Restore");
+  await app.press("label:Confirm");
+  await app.waitFor("text:::1 recovered");
+  expect(app.storage()[k]).toBe(raw);
+  expect(JSON.parse(app.storage()[draftStorageKey("one", "1")])).toEqual(JSON.parse(raw));
+});
+test("restart after a lost acknowledgement rebases only onto the submitted content", async () => {
+  const k = draftStorageKey("one", "1");
+  const { app, requests } = await loggedIn(false, false, {
+    content: "B",
+    storage: {
+      [k]: JSON.stringify({ id: "1", base: "A", text: "C", pending: "B" }),
+    },
+  });
+  await app.press("text:Dev");
+  await app.waitFor("text:C");
+  await app.press("label:Pending");
+  await app.waitUntil(() => requests.length === 2);
+  expect(requests[1]).toMatchObject({
+    action: "save",
+    drafts: [{ id: "1", base: "B", text: "C" }],
+  });
+});
+test("unopened persisted draft prevents global replace", async () => {
+  const k = draftStorageKey("one", "1");
+  const { app, requests } = await loggedIn(false, false, {
+    storage: {
+      [k]: JSON.stringify({ id: "1", base: "::1 dev.test", text: "C" }),
+    },
+  });
+  await app.press("label:Find and replace");
+  await app.type("text:Search all saved sources", "dev");
+  await app.waitFor("Found 1 matches");
+  await app.press("label:Replace");
+  await app.press("label:Confirm");
+  await app.waitFor("Apply or discard the draft first · Dev");
+  expect(requests.length).toBe(1);
+});
+test("search records completed queries in place and skips invalid regex", async () => {
+  const { app } = await loggedIn();
+  await app.press("label:Find and replace");
+  await app.press("label:Regex");
+  await app.type("text:Search all saved sources", "D");
+  await app.waitUntil(() => !!app.storage()["queries:one"]);
+  await app.type("id:global-search", "E");
+  await app.waitUntil(() => JSON.parse(app.storage()["queries:one"]).length === 2);
+  await app.type("id:global-search", "[");
+  await app.press("label:Back");
+  expect(JSON.parse(app.storage()["queries:one"]).length).toBe(2);
+});
+
+test("previewing trash does not submit a draft and restoring reloads it", async () => {
+  const { app, requests } = await loggedIn(false, false, {
+    storage: {
+      [draftStorageKey("one", "1")]: JSON.stringify({
+        id: "1",
+        base: "::1 dev.test",
+        text: "::1 edited",
+      }),
+    },
+  });
+  await app.press("text:Dev");
+  await app.waitFor("text:::1 edited");
+  await app.rightClick("text:Dev >> nth=1");
+  await app.press("Move to trash");
+  await app.waitFor("Saved");
+  await app.press("label:Trash");
+  await app.press("text:Dev");
+  await app.waitFor("text:::1 dev.test");
+  expect(app.texts().includes("Pending")).toBe(false);
+  await app.press("label:Restore");
+  await app.waitFor("text:::1 edited");
+  await app.waitFor("label:Pending");
+  expect(requests.length).toBe(3);
+});
+
+test("restoring an unopened profile from trash loads its persisted draft", async () => {
+  const { app } = await loggedIn(false, false, {
+    deleted: true,
+    storage: {
+      [draftStorageKey("one", "1")]: JSON.stringify({
+        id: "1",
+        base: "::1 dev.test",
+        text: "::1 recovered",
+      }),
+    },
+  });
+  await app.press("label:Trash");
+  await app.press("text:Dev");
+  await app.waitFor("text:::1 dev.test");
+  await app.press("label:Restore");
+  await app.waitFor("text:::1 recovered");
+  await app.waitFor("label:Pending");
+});
+test("recovery never rebases over an unrelated external edit", async () => {
+  const k = draftStorageKey("one", "1");
+  const raw = JSON.stringify({ id: "1", base: "A", text: "C", pending: "B" });
+  const { app } = await loggedIn(false, false, {
+    content: "external",
+    storage: { [k]: raw },
+  });
+  await app.press("text:Dev");
+  await app.waitFor("text:C");
+  expect(app.storage()[k]).toBe(raw);
+});
+
+test("toggle captures unopened local drafts only from the active directory", async () => {
+  const k = draftStorageKey("one", "1"),
+    other = draftStorageKey("two", "1");
+  const d = { id: "1", base: "::1 dev.test", text: "::1 changed" };
+  const { app, requests } = await loggedIn(false, false, {
+    storage: { [k]: JSON.stringify(d), [other]: "untouched" },
+  });
+  await app.press("label:Dev");
+  await app.waitFor("Saved");
+  expect(requests[1]).toMatchObject({ action: "toggle", drafts: [d] });
+  expect(app.storage()[k]).toBe(undefined);
+  expect(app.storage()[other]).toBe("untouched");
+});
+test("unopened draft conflict prevents sending the toggle", async () => {
+  const k = draftStorageKey("one", "1");
+  const d = JSON.stringify({ id: "1", base: "old", text: "::1 changed" });
+  const { app, requests } = await loggedIn(false, false, {
+    storage: { [k]: d },
+  });
+  await app.press("label:Dev");
+  await app.waitFor("Source changed. Draft retained. · Dev");
+  expect(requests.length).toBe(1);
+  expect(app.storage()[k]).toBe(d);
+});
+
+for (const state of ["inactive", "background"] as const) {
+  test("leaving the app cancels pending blur saves: " + state, async () => {
+    const { app, requests } = await loggedIn();
+    await app.press("label:Search names or domains");
+    await app.press("text:Dev");
+    await app.press("text:::1 dev.test");
+    await app.keyboard.press("mod+/");
+    await app.waitFor("label:Pending");
+    await app.setLifecycle(state);
+    await app.type("text:Search names or domains", "d");
+    await app.setLifecycle("active");
+    await new Promise<void>((resolve) => setTimeout(resolve, 180));
+    expect(requests.length).toBe(1);
+    await app.waitFor("label:Pending");
+  });
+}
+for (const background of [true, false]) {
+  test("cancel blur during draft validation, background: " + background, async () => {
+    const k = draftStorageKey("one", "1");
+    const raw = JSON.stringify({
+      id: "1",
+      base: "A",
+      pending: "B",
+      text: "C",
+    });
+    const { app, requests } = await loggedIn(false, false, {
+      content: "A",
+      storage: { [k]: raw },
+      syncDelay: 650,
+    });
+    await app.press("label:Search names or domains");
+    await app.press("text:Dev");
+    await app.press("text:C");
+    await app.type("text:Search names or domains", "d");
+    await app.waitUntil(() => requests.length === 2);
+    expect(requests[1]).toMatchObject({ action: "state" });
+    if (background) await app.setLifecycle("background");
+    else await app.press("text:C");
+    await new Promise<void>((resolve) => setTimeout(resolve, 750));
+    expect(requests.length).toBe(2);
+    expect(app.storage()[k]).toBe(raw);
+    await app.waitFor("label:Pending");
+  });
+}
+for (const cancel of [true, false]) {
+  test("switch press combines the save unless cancelled: " + cancel, async () => {
+    const { app, requests } = await loggedIn();
+    await app.press("label:Search names or domains");
+    await app.press("text:Dev");
+    await app.press("text:::1 dev.test");
+    await app.keyboard.press("mod+/");
+    await app.waitFor("label:Pending");
+    await app.touch([{ id: 1, actions: [{ type: "down", target: "label:Team" }] }]);
+    await app.type("text:Search names or domains", "team");
+    await new Promise<void>((resolve) => setTimeout(resolve, 180));
+    if (cancel) {
+      await app.touch([{ id: 1, actions: [{ type: "cancel" }] }]);
+      await app.waitFor("Saved");
+      expect(requests.length).toBe(2);
+      expect(requests[1]).toMatchObject({
+        action: "save",
+        drafts: [{ id: "1", text: "# ::1 dev.test" }],
+      });
+      return;
+    }
+    await app.touch([{ id: 1, actions: [{ type: "up" }] }]);
+    await app.press("label:Team");
+    await app.waitFor("Saved");
+    expect(requests.length).toBe(2);
+    expect(requests[1]).toMatchObject({
+      action: "toggle",
+      id: "2",
+      drafts: [{ id: "1", text: "# ::1 dev.test" }],
+    });
+  });
+}
+test("leaving the editor for the sidebar filter saves the draft", async () => {
+  const { app, requests } = await loggedIn();
+  await app.press("label:Search names or domains");
+  await app.press("text:Dev");
+  await app.press("text:::1 dev.test");
+  await app.keyboard.press("mod+/");
+  await app.waitFor("label:Pending");
+  await app.type("text:Search names or domains", "dev");
+  await app.waitFor("Saved");
+  expect(requests[1]).toMatchObject({
+    action: "save",
+    drafts: [{ id: "1", text: "# ::1 dev.test" }],
+  });
+});
+
+test("global regex replacement keeps Unicode code points intact", async () => {
+  const { app, requests } = await loggedIn(false, false, { content: "# 😀" });
+  await app.press("label:Find and replace");
+  await app.press("label:Regex");
+  await app.type("id:global-search", ".");
+  await app.type("text:Replace with", "X");
+  await app.waitFor("Found 3 matches");
+  await app.press("label:Replace all local matches");
+  await app.press("label:Confirm");
+  await app.waitFor("Saved");
+  expect(requests[1]).toMatchObject({ entries: { "1": "XXX" } });
+  expect(JSON.parse(app.storage()["replacements:one"])).toEqual(["X"]);
+});
+test("previous and next stop at the boundaries and deletion selects the following result", async () => {
+  const { app } = await loggedIn(false, false, { content: "a a a" });
+  await app.press("label:Find and replace");
+  await app.type("id:global-search", "a");
+  await app.waitFor("Found 3 matches");
+  await app.waitFor("1 / 3");
+  await app.press("label:Next");
+  await app.waitFor("2 / 3");
+  await app.press("label:Next");
+  await app.waitFor("3 / 3");
+  await app.press("label:Previous");
+  await app.waitFor("2 / 3");
+  await app.press("label:Replace >> nth=1");
+  await app.press("label:Confirm");
+  await app.waitFor("2 / 2");
+  expect(app.storage()["replacements:one"]).toBe(undefined);
+});
+test("only the current directory search and replacement history is visible", async () => {
+  const { app } = await loggedIn(false, false, {
+    storage: {
+      "queries:one": JSON.stringify([{ value: "public.test", regex: false, caseSensitive: true }]),
+      "queries:two": JSON.stringify([{ value: "private.test", regex: false, caseSensitive: true }]),
+      "replacements:one": JSON.stringify(["updated.test", ""]),
+      "replacements:two": JSON.stringify(["secret.test"]),
+    },
+  });
+  await app.press("label:Find and replace");
+  await app.waitFor("label:public.test");
+  await app.waitFor("label:updated.test");
+  expect(app.texts().includes("private.test")).toBe(false);
+  expect(app.texts().includes("secret.test")).toBe(false);
+  expect(app.texts().includes("∅")).toBe(false);
+});
+test("a search hit follows lines inserted before it in the restored draft", () => {
+  const saved = "a\ndev.test";
+  const hit = { index: 2, length: 3 };
+  expect(draftMatch(saved, "pre\nmore\n" + saved, /dev/gu, hit)).toEqual({
+    anchor: { line: 3, column: 0 },
+    head: { line: 3, column: 3 },
+  });
+  expect(draftMatch(saved, "a\nother", /dev/gu, hit)).toBe(undefined);
+});
+
+for (const bad of ["{", JSON.stringify({ id: "3", text: "other draft", base: "different" })]) {
+  test(
+    "failed batch opens the blocking draft without dropping normal edits " + bad.length,
+    async () => {
+      const a = draftStorageKey("one", "1"),
+        b = draftStorageKey("one", "3");
+      const good = JSON.stringify({
+        id: "1",
+        text: "draft A",
+        base: "::1 dev.test",
+      });
+      const { app, requests } = await loggedIn(false, false, {
+        secondLocal: true,
+        storage: { [a]: good, [b]: bad },
+      });
+      await app.press("text:Dev");
+      await app.waitFor("text:draft A");
+      await app.press("text:Other");
+      await app.waitFor("label:Find · Other");
+      expect(app.storage()[a]).toBe(good);
+      expect(app.storage()[b]).toBe(bad);
+      await app.press("label:Find · Other");
+      await app.waitFor(bad === "{" ? "text:other saved" : "text:other draft");
+      await app.press("label:Discard draft");
+      await app.press("label:Confirm");
+      await app.waitUntil(() => app.storage()[b] === undefined);
+      await app.press("text:Dev");
+      await app.waitFor("text:draft A");
+      expect(app.storage()[a]).toBe(good);
+      expect(requests.length).toBe(1);
+    },
+  );
+}
+for (const [shortcut, target] of [
+  ["mod+f", "label:Previous"],
+  ["mod+shift+f", "Search all saved sources"],
+  ["mod+n", "New profile"],
+  ["Control+s", "Saved"],
+  ["mod+s", "Saved"],
+]) {
+  test("focused editor shortcut " + shortcut, async () => {
+    const { app } = await loggedIn();
+    await app.press("text:Dev");
+    await app.press("text:::1 dev.test");
+    if (target === "Saved") {
+      await app.keyboard.press("mod+/");
+      await app.waitFor("label:Pending");
+    }
+    await app.keyboard.press(shortcut);
+    await app.waitFor(target);
+  });
+}
+for (const leave of [true, false]) {
+  test("a second edit blurred while saving respects app visibility, left: " + leave, async () => {
+    const first = responseGate();
+    const { app, requests } = await loggedIn(false, false, {
+      hold: (action, count) => (action === "save" && count === 2 ? first.waiting : undefined),
+    });
+    await app.press("label:Search names or domains");
+    await app.press("text:Dev");
+    await app.press("text:::1 dev.test");
+    await app.keyboard.press("mod+/");
+    await app.waitFor("label:Pending");
+    await app.keyboard.press("mod+s");
+    await app.waitUntil(() => requests.length === 2);
+    await app.keyboard.press("mod+z");
+    await app.type("text:Search names or domains", "dev");
+    await app.touch([
+      {
+        id: 1,
+        actions: [{ type: "down", target: "label:Dev" }, { type: "up" }],
+      },
+    ]);
+    if (leave) await app.setLifecycle("background");
+    expect(requests.length).toBe(2);
+    first.release();
+    if (leave) {
+      await app.waitFor("Saved");
+      await app.setLifecycle("active");
+      await new Promise<void>((resolve) => setTimeout(resolve, 180));
+      expect(requests.length).toBe(2);
+      await app.waitFor("label:Pending");
+      return;
+    }
+    await app.waitUntil(() => requests.length === 3);
+    expect(requests[2]).toMatchObject({
+      action: "save",
+      drafts: [{ id: "1", base: "# ::1 dev.test", text: "::1 dev.test" }],
+    });
+  });
+}
+test("replacement conflict reloads results without retrying the write", async () => {
+  const { app, requests } = await loggedIn(false, false, {
+    replaceConflict: true,
+  });
+  await app.press("label:Find and replace");
+  await app.type("id:global-search", "dev");
+  await app.waitFor("Found 1 matches");
+  await app.press("label:Replace");
+  await app.press("label:Confirm");
+  await app.waitFor("Found 2 matches");
+  expect(requests[2]).toMatchObject({ action: "state" });
+  expect(requests.length).toBe(3);
+});
+test("switching queries during a replacement keeps the first new hit", async () => {
+  const { app, requests } = await loggedIn(false, false, {
+    content: "ab ab a ab ab",
+    delay: 450,
+  });
+  await app.press("label:Find and replace");
+  await app.type("id:global-search", "a");
+  await app.waitFor("Found 5 matches");
+  await app.press("label:Replace >> nth=2");
+  await app.press("label:Confirm");
+  await app.waitUntil(() => requests.length === 2);
+  await app.type("id:global-search", "b");
+  await app.waitFor("Saved");
+  await app.waitFor("1 / 4");
+});
+test("stable namespace imports old scoped drafts and histories once", async () => {
+  const old = draftStorageKey("before", "1"),
+    active = draftStorageKey("one", "1");
+  const raw = JSON.stringify({
+    id: "1",
+    base: "::1 dev.test",
+    text: "recovered",
+  });
+  const { app } = await loggedIn(false, false, {
+    previousScope: "before",
+    storage: {
+      [old]: raw,
+      "queries:before": '["dev"]',
+      "replacements:before": '["abc"]',
+    },
+  });
+  expect(app.storage()[active]).toBe(raw);
+  expect(app.storage()["queries:one"]).toBe('["dev"]');
+  expect(app.storage()["replacements:one"]).toBe('["abc"]');
+  await app.press("text:Dev");
+  await app.waitFor("text:recovered");
+});
+
+test("search result divider restores and saves the dragged width", async () => {
+  const { app } = await loggedIn(false, false, {
+    storage: { paneWidths: "[268,232,176]" },
+  });
+  await app.press("label:Find and replace");
+  await app.type("id:global-search", "dev");
+  await app.waitFor("id:resize-results");
+  expect(app.layout("id:result-name")!.width).toBe(176);
+
+  await app.drag("id:resize-results", { x: 30, y: 0 });
+  expect(app.storage().paneWidths).toBe("[268,232,206]");
+  expect(app.layout("id:result-name")!.width).toBe(206);
+});
+
+test("mixed comment selection reverses each line independently", () => {
+  const edits = lineEdits("  # 127.0.0.1 a.test\n127.0.0.1 b.test", [
+    { anchor: { line: 0, column: 0 }, head: { line: 1, column: 9 } },
+  ]);
+  expect(edits.map((e) => [e.range.start.column, e.range.end.column, e.text])).toEqual([
+    [2, 4, ""],
+    [0, 0, "# "],
+  ]);
+});
+test("repeated comment shortcuts advance a single caret", async () => {
+  const { app } = await loggedIn(false, false, {
+    content: "::1 a.test\n::1 b.test",
+  });
+  await app.press("text:Dev");
+  await app.press("text:::1 a.test");
+  await app.keyboard.press("mod+/");
+  await app.waitFor("label:Pending");
+  await app.keyboard.press("mod+/");
+  const k = draftStorageKey("one", "1");
+  await app.waitUntil(
+    () => !!app.storage()[k] && JSON.parse(app.storage()[k]).text === "# ::1 a.test\n# ::1 b.test",
+  );
+});
+test("Escape while saving cannot close a form that later fails", async () => {
+  const gate = responseGate();
+  const { app, requests } = await loggedIn(false, true, {
+    hold: (action) => (action === "create" ? gate.waiting : undefined),
+  });
+  await app.press("label:New");
+  await app.type("text:Name", "Keep this");
+  await app.press("Save profile");
+  await app.waitUntil(() => requests.length === 2);
+  await app.keyboard.press("escape");
+  gate.release();
+  await app.waitFor("write failed");
+  await app.waitFor("text:Keep this");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("Save profile"));
+});
+test("profile save locks the submitted name and reports that snapshot", async () => {
+  const gate = responseGate();
+  const { app, requests } = await loggedIn(false, false, {
+    hold: (action) => (action === "update" ? gate.waiting : undefined),
+  });
+  await app.rightClick("text:Dev");
+  await app.press("text:Edit");
+  await app.press("Save profile");
+  await app.waitUntil(() => requests.length === 2);
+  const error = await app.type("text:Dev", "Not submitted").then(() => "", String);
+  expect(error).toContain("not editable");
+  await app.press("label:Back");
+  await app.waitFor("Save profile");
+  expect(app.texts().includes("Not submitted")).toBe(false);
+  gate.release();
+  await app.waitFor("Saved");
+  expect(requests[1]).toMatchObject({ action: "update", title: "Dev" });
+  await app.press("label:Messages");
+  expect(app.texts()).toContain("Edit profile · Dev");
+});
+
+test("profile form keeps input across navigation shortcuts", async () => {
+  const { app, requests } = await loggedIn();
+  await app.press("label:New");
+  await app.type("text:Name", "Keep this");
+  for (const combo of ["mod+,", "mod+shift+f", "mod+n"]) await app.keyboard.press(combo);
+  await app.press("Save profile");
+  expect(requests[1]).toMatchObject({ action: "create", title: "Keep this" });
+});
+
+function memoryStorage(
+  records: Map<string, string>,
+  check: (operation: "read" | "write", key: string) => void,
+) {
+  return {
+    keys: async () => [...records.keys()],
+    getItem: async (key: string) => {
+      check("read", key);
+      return records.get(key) ?? null;
+    },
+    setItem: async (key: string, value: string) => {
+      check("write", key);
+      records.set(key, value);
+    },
+    removeItem: async (key: string) => {
+      records.delete(key);
+    },
+  };
+}
+
+test("conflict copy uses the visible edit, including empty edits, before shared storage", async () => {
+  const shared = new Map([["draft", JSON.stringify({ text: "other tab text" })]]);
+  const store = createDraftStore(memoryStorage(shared, () => {}));
+  for (const text of ["# ::1 dev.test", ""]) {
+    expect(await store.copyText("draft", { id: "1", base: "::1 dev.test", text })).toBe(text);
+  }
+  expect(await store.copyText("draft")).toBe("other tab text");
+  shared.set("draft", "{damaged");
+  expect(await store.copyText("draft")).toBe("{damaged");
+});
+
+test("rechecking a repaired draft keeps genuine local and server conflicts blocked", () => {
+  const edit = { id: "1", text: "new", base: "old" };
+  expect(draftConflicts(undefined, undefined, "old")).toBe(false);
+  expect(draftConflicts(edit, undefined, "old")).toBe(true);
+  expect(draftConflicts(edit, { ...edit, text: "other" }, "old")).toBe(true);
+  expect(draftConflicts(undefined, edit, "other")).toBe(true);
+  expect(draftConflicts(edit, { ...edit, pending: "new" }, "new")).toBe(false);
+});
+
+test("discard a damaged draft only if the inspected bytes still match", async () => {
+  const memory = { id: "1", base: "saved", text: "edit" };
+  const shared = new Map([["draft", "{bad"]]);
+  const store = createDraftStore(memoryStorage(shared, () => {}));
+  const broken = await store.get("draft");
+  for (const newer of ["{other", JSON.stringify(memory)]) {
+    shared.set("draft", newer);
+    expect(await store.discard("draft", "1", memory, broken)).toBe(true);
+    expect(shared.get("draft")).toBe(newer);
+  }
+  shared.set("draft", "{bad");
+  expect(await store.discard("draft", "1", memory, broken)).toBe(false);
+  expect(shared.has("draft")).toBe(false);
+});
+
+for (const fault of ["read", "write"])
+  test("retry after a failed draft " + fault + " only replaces the observed revision", async () => {
+    const initial = { id: "1", base: "saved", text: "v1" };
+    const next = { ...initial, text: "v2" };
+    for (const original of [undefined, initial]) {
+      for (const otherTab of [false, true]) {
+        const data = new Map<string, string>();
+        if (original) data.set("draft", JSON.stringify(original));
+        let fail = true;
+        const store = createDraftStore(
+          memoryStorage(data, (op) => {
+            if (fail && op === fault) throw Error("storage unavailable");
+          }),
+        );
+        const conflict = () => Error("draft conflict");
+        const writing = store.save("draft", next, original, conflict).catch(String);
+        await store.queued();
+        expect(store.failed.has("draft")).toBe(true);
+        expect(await writing).toContain("storage unavailable");
+        expect(await store.save("draft", next, next, conflict).catch(String)).toContain(
+          "storage unavailable",
+        );
+        fail = false;
+        if (otherTab) data.set("draft", JSON.stringify({ ...initial, text: "other" }));
+        const retry = await store.save("draft", next, next, conflict).catch(String);
+        if (otherTab) expect(retry).toContain("draft conflict");
+        expect(JSON.parse(data.get("draft")!).text).toBe(otherTab ? "other" : "v2");
+      }
+    }
+  });
+
+test("late history reads cannot activate a disconnected workspace", async () => {
+  const started = responseGate(),
+    resume = responseGate();
+  const storage = memoryStorage(
+    new Map([
+      ["replacements:a", '["private"]'],
+      ["replacements:b", '["current"]'],
+    ]),
+    () => {},
+  );
+  const workspace = createWorkspace(() => {}, {
+    ...storage,
+    async getItem(key) {
+      if (key === "replacements:a") {
+        started.release();
+        await resume.waiting;
+      }
+      return storage.getItem(key);
+    },
+  });
+  const old = workspace.activate({ draftScope: "a" });
+  await started.waiting;
+  workspace.invalidate();
+  await workspace.activate({ draftScope: "b" });
+  resume.release();
+  await old;
+  expect(workspace.ready()).toBe("b");
+  expect(workspace.replacements()).toEqual(["current"]);
+});
+
+test("two workspaces merge simultaneous replacement and query history writes", async () => {
+  const records = new Map<string, string>();
+  const storage = memoryStorage(records, () => {});
+  const a = createWorkspace(() => {}, storage),
+    b = createWorkspace(() => {}, storage);
+  for (const tab of [a, b]) await tab.activate({ draftScope: "one" });
+  const first = { value: "first", regex: true, caseSensitive: false },
+    second = { value: "second", regex: false, caseSensitive: true };
+  await Promise.all([
+    a.remember("first"),
+    b.remember("second"),
+    a.remember(first),
+    b.remember(second),
+  ]);
+  expect(JSON.parse(records.get("replacements:one")!)).toEqual(["second", "first"]);
+  expect(JSON.parse(records.get("queries:one")!)).toEqual([second, first]);
+  await a.remember({ ...first, regex: false });
+  expect(a.queries()).toEqual([{ ...first, regex: false }, second]);
+  records.set("queries:one", "{broken");
+  await b.remember(first);
+  expect(records.get("queries:one")).toBe("{broken");
+  expect(b.canRemember("queries")).toBe(false);
+});
+
+for (const kind of ["draft", "queries", "replacements"]) {
+  test("delayed scope migration preserves newer " + kind, async () => {
+    const key = (scope: string) =>
+      kind === "draft" ? draftStorageKey(scope, "1") : kind + ":" + scope;
+    const from = key("old"),
+      to = key("current");
+    const records = new Map([[from, '["old"]']]);
+    const base = memoryStorage(records, () => {});
+    const data = { draftScope: "current", previousDraftScope: "old" };
+    const a = createWorkspace(() => {}, base);
+    let paused = false;
+    const b = createWorkspace(() => {}, {
+      ...base,
+      async getItem(k: string) {
+        const value = await base.getItem(k);
+        if (!paused && k === from) {
+          paused = true;
+          await a.activate(data);
+          expect(records.get(to)).toBe('["old"]');
+          await base.setItem(to, '["new"]');
+        }
+        return value;
+      },
+    });
+    await b.activate(data);
+    expect(paused).toBe(true);
+    expect(b.failure()).toBe("");
+    expect(records.get(to)).toBe('["new"]');
+  });
+}
+
+test("directory switch publishes the new revision even if draft migration needs a retry", async () => {
+  const from = draftStorageKey("old-b", "1"),
+    to = draftStorageKey("b", "1");
+  const records = new Map([
+    [from, "B draft"],
+    ["queries:old-b", '["B"]'],
+    [draftStorageKey("a", "1"), "A draft"],
+  ]);
+  let full = true;
+  let current = { draftScope: "a", rev: 1 };
+  const workspace = createWorkspace<{
+    draftScope: string;
+    rev: number;
+    previousDraftScope?: string;
+  }>(
+    (value) => {
+      current = value;
+    },
+    memoryStorage(records, (op) => {
+      if (op === "write" && full) throw Error("quota");
+    }),
+  );
+  await workspace.activate(current);
+  const target = { draftScope: "b", previousDraftScope: "old-b", rev: 2 };
+  await workspace.activate(target);
+  expect(current).toEqual(target);
+  expect(workspace.ready()).toBe("");
+  expect(workspace.failure()).toContain("quota");
+  expect(records.get(from)).toBe("B draft");
+  full = false;
+  await workspace.activate({ ...target, rev: 3 });
+  expect(workspace.ready()).toBe("b");
+  expect(workspace.failure()).toBe("");
+  expect(current.rev).toBe(3);
+  expect(records.get(to)).toBe("B draft");
+  expect(records.get("queries:b")).toBe('["B"]');
+  expect(records.get(draftStorageKey("a", "1"))).toBe("A draft");
+});
+test("preferences cannot dismiss a profile being edited", async () => {
+  const { app, requests } = await loggedIn();
+  await app.rightClick("text:Dev");
+  await app.press("text:Edit");
+  await app.waitFor("Edit profile");
+  await app.keyboard.press("mod+,");
+  await app.press("Save profile");
+  await app.waitFor("text:::1 dev.test");
+  expect(requests[1]).toMatchObject({
+    action: "update",
+    id: "1",
+    title: "Dev",
+  });
+});
+
+for (const action of ["network", "update", "create"]) {
+  test("late poll cannot advance the edit version of " + action, async () => {
+    const resume = responseGate();
+    let polling = false;
+    const { app, requests } = await loggedIn(false, false, {
+      poll: () => {
+        polling = true;
+      },
+      hold: (kind) => (polling && kind === "state" ? resume.waiting : undefined),
+    });
+    await app.waitUntil(() => polling);
+    if (action === "network") {
+      await app.keyboard.press("mod+,");
+      await app.press("label:Refresh on startup");
+    } else if (action === "update") {
+      await app.rightClick("text:Team");
+      await app.press("text:Edit");
+      await app.waitFor("Save profile");
+    } else {
+      await app.press("label:New");
+      await app.type("text:Name", "Fresh");
+    }
+    resume.release();
+    await app.waitFor("text:Updated elsewhere");
+    await app.press(action === "network" ? "Save network settings" : "Save profile");
+    await app.waitFor("Data changed. Sync and retry.");
+    expect(requests[1]).toMatchObject({ action, rev: 2, draftScope: "one" });
+    if (action === "network") {
+      expect(requests[1]).toMatchObject({
+        proxy: "http://old.test",
+        dns: "alidns",
+        startup: true,
+      });
+      await app.press("label:Sync");
+      await app.waitFor("Success");
+      await app.waitFor("text:http://new.test");
+      expect(requests.length).toBe(3);
+      await app.press("label:Restore my edits");
+      await app.press("Save network settings");
+      await app.waitFor("Saved");
+      expect(requests[3]).toMatchObject({
+        action: "network",
+        rev: 3,
+        draftScope: "one",
+        proxy: "http://new.test",
+        dns: "google",
+        startup: true,
+      });
+    }
+    if (action === "update")
+      expect(requests[1]).toMatchObject({
+        id: "2",
+        url: "https://example.test/hosts",
+      });
+  });
+}
+test("late poll clears the batch selection before a different snapshot can be deleted", async () => {
+  let started = false;
+  const resume = responseGate();
+  const { app, requests } = await loggedIn(false, false, {
+    poll: () => {
+      started = true;
+    },
+    hold: (kind) => (started && kind === "state" ? resume.waiting : undefined),
+  });
+  await app.waitUntil(() => started);
+  await app.press("label:History");
+  await app.press("label:2026-12-27T01:02:03Z");
+  await app.waitFor("label:Delete · 1");
+  await app.type("id:history-limit", " ");
+  await app.keyboard.press("mod+a");
+  await app.type("id:history-limit", "5");
+  resume.release();
+  await app.waitFor("label:2026-12-28T01:02:03Z");
+  expect(app.shows("label:Delete · 1")).toBe(false);
+  await app.press("Save limit");
+  await app.waitFor("Data changed. Sync and retry.");
+  expect(requests.length).toBe(1);
+  await app.press("label:Sync");
+  await app.waitFor("Success");
+  await app.waitFor("text:4");
+  await app.press("label:Restore my edits");
+  await app.press("Save limit");
+  await app.waitFor("Saved");
+  expect(requests[2]).toMatchObject({
+    action: "recording",
+    rev: 3,
+    draftScope: "one",
+    limit: 5,
+  });
+});
+
+for (const name of ["queries", "replacements"]) {
+  test("sync retries global " + name + " migration before publishing ready", async () => {
+    const records = new Map([[name, '["legacy"]']]);
+    let fail = true;
+    const workspace = createWorkspace(
+      () => {},
+      memoryStorage(records, (op) => {
+        if (op === "write" && fail) throw Error("quota");
+      }),
+    );
+    const data = { draftScope: "current" };
+    await workspace.activate(data);
+    expect(workspace.failure()).toContain("quota");
+    expect(workspace.ready()).toBe("");
+    expect(records.get(name)).toBe('["legacy"]');
+    fail = false;
+    await workspace.activate(data);
+    expect(workspace.ready()).toBe("current");
+    expect(workspace.failure()).toBe("");
+    expect(records.has(name)).toBe(false);
+    expect(records.get(name + ":current")).toContain("legacy");
+  });
+}
+test("comments precede indentation and remove all spacing after the marker", () => {
+  const edits = lineEdits("  ::1 a\n  #    ::1 b\n  ", [
+    { anchor: { line: 0, column: 0 }, head: { line: 2, column: 2 } },
+  ]);
+  expect(edits.map((e) => [e.range.start.column, e.range.end.column, e.text])).toEqual([
+    [0, 0, "# "],
+    [2, 7, ""],
+  ]);
+});
+
+test("comment shortcut leaves a blank line caret in place", async () => {
+  const { app } = await loggedIn(false, false, { content: "  \n::1 b.test" });
+  await app.press("text:Dev");
+  await app.press("text:::1 b.test");
+  await app.keyboard.press("mod+Home");
+  await app.keyboard.press("mod+/");
+  await app.keyboard.press("Delete");
+  const k = draftStorageKey("one", "1");
+  await app.waitUntil(() => !!app.storage()[k]);
+  expect(JSON.parse(app.storage()[k]).text).toBe(" \n::1 b.test");
+});
+test("comment shortcut places the final line caret at the end", async () => {
+  const { app } = await loggedIn();
+  await app.press("text:Dev");
+  await app.press("text:::1 dev.test");
+  await app.keyboard.press("Home");
+  await app.keyboard.press("mod+/");
+  await app.waitFor("label:Pending");
+  await app.keyboard.press("Backspace");
+  const k = draftStorageKey("one", "1");
+  expect(JSON.parse(app.storage()[k]).text).toBe("# ::1 dev.tes");
+});
+
+test("broken search history does not block editing or overwrite the original", async () => {
+  const { app } = await loggedIn(false, false, {
+    storage: { "queries:one": "{bad" },
+  });
+  await app.press("label:Dev");
+  await app.waitFor("Saved");
+  await app.press("label:Find and replace");
+  await app.type("text:Search all saved sources", "dev");
+  await app.press("label:Back");
+  expect(app.storage()["queries:one"]).toBe("{bad");
+  await app.press("label:Reset damaged search history");
+  await app.waitUntil(() => !app.storage()["queries:one"]);
+  expect(Object.values(app.storage())).toContain("{bad");
+});
+
+for (const failKey of ["legacyHistoryScope", "replacements:a"]) {
+  test("global history stays bound to A after a failed write to " + failKey, async () => {
+    const records = new Map([
+      ["queries", '["first"]'],
+      ["replacements", '["private"]'],
+    ]);
+    let fail = true;
+    const open = () =>
+      createWorkspace(
+        () => {},
+        memoryStorage(records, (op, key) => {
+          if (op === "write" && fail && key === failKey) throw Error("quota");
+        }),
+      );
+    const a = open();
+    await a.activate({ draftScope: "a" });
+    expect(a.failure()).toContain("quota");
+    for (const action of [
+      "toggle",
+      "apply",
+      "save",
+      "replace",
+      "delete",
+      "deleteMany",
+      "move",
+      "up",
+      "down",
+      "settings",
+      "restore",
+      "create",
+      "update",
+      "refresh",
+      "restorePending",
+      "unknown",
+    ]) {
+      expect(a.canRequest(action)).toBe(false);
+    }
+    expect(a.canRequest("state")).toBe(true);
+    expect(a.canRequest("switchDirectory")).toBe(true);
+    const firstWrite = failKey === "legacyHistoryScope";
+    expect(records.has("queries:a")).toBe(!firstWrite);
+    if (firstWrite) {
+      expect(await a.persistHistoryOwner().catch(String)).toContain("quota");
+      expect(records.get("queries")).toBe('["first"]');
+    }
+    fail = false;
+    const b = firstWrite ? a : open();
+    await b.activate({ draftScope: "b" });
+    expect(b.ready()).toBe("b");
+    expect(b.canRequest("delete")).toBe(true);
+    expect(b.replacements()).toEqual([]);
+    expect(b.queries()).toEqual([]);
+    expect(records.has("replacements:b")).toBe(false);
+    expect(records.get("replacements")).toBe('["private"]');
+    expect(records.get("legacyHistoryScope")).toBe("a");
+    const restarted = open();
+    await restarted.activate({ draftScope: "a" });
+    expect(restarted.replacements()).toEqual(["private"]);
+    expect(restarted.queries()[0].value).toBe("first");
+    expect(records.has("replacements")).toBe(false);
+  });
+}
+
+test("failed backup leaves damaged replacement history intact and queries writable", async () => {
+  const records = new Map([["replacements:a", "[null]"]]);
+  const workspace = createWorkspace(
+    () => {},
+    memoryStorage(records, (op) => {
+      if (op === "write") throw Error("quota");
+    }),
+  );
+  await workspace.activate({ draftScope: "a" });
+  expect(workspace.canRemember("queries")).toBe(true);
+  expect(workspace.canRemember("replacements")).toBe(false);
+  expect(await workspace.resetHistory().catch(String)).toContain("quota");
+  expect(records.get("replacements:a")).toBe("[null]");
+  expect(workspace.ready()).toBe("a");
+});
+
+for (const failKey of ["legacyHistoryScope", "queries", "replacements"]) {
+  test("switch retries failed history ownership read of " + failKey, async () => {
+    const records = new Map([["replacements", '["private"]']]);
+    if (failKey !== "replacements") records.set("queries", '["original"]');
+    let fail = true;
+    const workspace = createWorkspace(
+      () => {},
+      memoryStorage(records, (op, key) => {
+        if (op === "read" && fail && key === failKey) throw Error("read failed");
+      }),
+    );
+    await workspace.activate({ draftScope: "a" });
+    expect(workspace.failure()).toContain("read failed");
+    expect(await workspace.persistHistoryOwner().catch(String)).toContain("read failed");
+    fail = false;
+    await workspace.persistHistoryOwner();
+    await workspace.activate({ draftScope: "b" });
+    expect(workspace.ready()).toBe("b");
+    expect(workspace.replacements()).toEqual([]);
+    expect(workspace.queries()).toEqual([]);
+    expect(records.get("legacyHistoryScope")).toBe("a");
+    expect(records.get("replacements")).toBe('["private"]');
+    await workspace.activate({ draftScope: "a" });
+    expect(workspace.replacements()).toEqual(["private"]);
+  });
+}

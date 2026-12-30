@@ -6,15 +6,17 @@ use std::{
 };
 use tokio::net::TcpListener;
 
-pub const PORT: u16 = 39861;
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub const PORT: u16 = 50761;
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Settings {
+    #[serde(default)]
+    pub port: Option<u16>,
     pub hosts: Vec<String>,
     pub allow: Vec<String>,
     pub hashes: Vec<String>,
 }
 
-pub fn names(text: &str) -> Result<Vec<String>> {
+pub fn names(text: &str, field: &'static str) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for name in text
         .split(|c: char| c == ',' || c.is_whitespace())
@@ -22,7 +24,7 @@ pub fn names(text: &str) -> Result<Vec<String>> {
     {
         let name = if let Ok(ip) = name.parse::<IpAddr>() {
             if ip.is_unspecified() || ip.is_multicast() || ip.to_canonical().is_unspecified() {
-                return Err("请指定具体的单播 IP".into());
+                return Err(field.into());
             }
             ip.to_string()
         } else {
@@ -36,7 +38,7 @@ pub fn names(text: &str) -> Result<Vec<String>> {
                 })
                 || !name.bytes().any(|b| b.is_ascii_alphabetic())
             {
-                return Err(format!("无效的 IP 或域名 {name}").into());
+                return Err(format!("{field}: {name}").into());
             }
             name.to_ascii_lowercase()
         };
@@ -54,9 +56,26 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<(bool, Option<Setting
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--web" => web = true,
+            "--web-port" => {
+                settings.port = Some(
+                    args.next()
+                        .ok_or("缺少端口")?
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or("invalid_port")?,
+                );
+            }
             "--sandbox" => sandbox = true,
             "--web-host" | "--web-allow" => {
-                let list = names(&args.next().ok_or("缺少 IP 或域名")?)?;
+                let list = names(
+                    &args.next().ok_or("缺少 IP 或域名")?,
+                    if arg == "--web-host" {
+                        "web_hosts"
+                    } else {
+                        "web_allow"
+                    },
+                )?;
                 if list.is_empty() {
                     return Err("缺少 IP 或域名".into());
                 }
@@ -75,14 +94,19 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<(bool, Option<Setting
             }
             _ => {
                 return Err(concat!(
-                    "SwitchHosts [--sandbox] [--web [--web-host IP/DOMAIN] ",
+                    "SwitchHosts [--sandbox] [--web [--web-port PORT] [--web-host IP/DOMAIN] ",
                     "[--web-allow IP/DOMAIN] [--web-password PASSWORD]]"
                 )
                 .into());
             }
         }
     }
-    if !web && !(passwords.is_empty() && settings.hosts.is_empty() && settings.allow.is_empty()) {
+    if !web
+        && !(settings.port.is_none()
+            && passwords.is_empty()
+            && settings.hosts.is_empty()
+            && settings.allow.is_empty())
+    {
         return Err("Web 参数需要 --web".into());
     }
     settings.hashes = hash(passwords)?;
@@ -94,10 +118,10 @@ pub fn hash(passwords: Vec<String>) -> Result<Vec<String>> {
         .into_iter()
         .map(|p| {
             if p.trim().is_empty() || p.len() > 1024 {
-                return Err("密码不能为空或超过 1024 字节".into());
+                return Err("invalid_password".into());
             }
             let mut bytes = [0; 16];
-            getrandom::fill(&mut bytes).map_err(|_| "无法生成随机盐")?;
+            getrandom::fill(&mut bytes).map_err(|_| "invalid_request: salt")?;
             let salt = SaltString::encode_b64(&bytes)?;
             Ok(Argon2::default()
                 .hash_password(p.as_bytes(), &salt)?
@@ -105,68 +129,84 @@ pub fn hash(passwords: Vec<String>) -> Result<Vec<String>> {
         })
         .collect()
 }
-async fn resolve(list: &[String]) -> Result<BTreeSet<IpAddr>> {
+async fn resolve(list: &[String], field: &str) -> Result<BTreeSet<IpAddr>> {
     let mut ips = BTreeSet::new();
     for name in list {
         let mut found = false;
         for addr in tokio::net::lookup_host((name.as_str(), PORT))
             .await
-            .map_err(|e| format!("{name} {e}"))?
+            .map_err(|e| format!("{field}: {name} {e}"))?
         {
             let ip = addr.ip().to_canonical();
             if ip.is_unspecified() || ip.is_multicast() {
-                return Err(format!("无效地址 {ip}").into());
+                return Err(format!("{field}: {ip}").into());
             }
             ips.insert(ip);
             found = true;
         }
         if !found {
-            return Err(format!("无法解析 {name}").into());
+            return Err(format!("{field}: {name}").into());
         }
     }
     Ok(ips)
 }
 pub struct Access {
+    pub listen: BTreeSet<IpAddr>,
     pub hosts: Vec<String>,
     pub clients: BTreeSet<IpAddr>,
     pub hashes: Vec<String>,
 }
 impl Access {
-    pub async fn prepare(settings: Settings) -> Result<(Self, Vec<TcpListener>)> {
-        let normalize = |items: Vec<String>| -> Result<Vec<String>> {
+    pub async fn prepare(
+        settings: Settings,
+        active: Option<&Self>,
+    ) -> Result<(Self, Vec<TcpListener>)> {
+        let normalize = |items: Vec<String>, field: &'static str| -> Result<Vec<String>> {
             if items.is_empty() {
                 return Ok(vec!["127.0.0.1".to_string()]);
             }
-            let list = names(&items.join(","))?;
+            let list = names(&items.join(","), field)?;
             if list.is_empty() {
-                return Err("地址不能为空".into());
+                return Err(field.into());
             }
             Ok(list)
         };
-        let names = normalize(settings.hosts)?;
-        let clients = resolve(&normalize(settings.allow)?).await?;
+        let port = settings.port.unwrap_or(PORT);
+        if port == 0 {
+            return Err("invalid_port".into());
+        }
+        let names = normalize(settings.hosts, "web_hosts")?;
+        // A hot port change must not implicitly refresh either DNS policy.
+        let (listen, clients) = match active {
+            Some(previous) => (previous.listen.clone(), previous.clients.clone()),
+            None => (
+                resolve(&names, "web_hosts").await?,
+                resolve(&normalize(settings.allow, "web_allow")?, "web_allow").await?,
+            ),
+        };
         let mut sockets = Vec::new();
-        for ip in resolve(&names).await? {
-            let addr = SocketAddr::new(ip, PORT);
+        for &ip in &listen {
+            let addr = SocketAddr::new(ip, port);
             sockets.push(
                 TcpListener::bind(addr)
                     .await
-                    .map_err(|e| format!("无法监听 {addr} {e}"))?,
+                    .map_err(|e| format!("port_busy: {addr} {e}"))?,
             );
         }
         let hosts = names
             .iter()
             .map(|n| {
                 if n.contains(':') {
-                    format!("[{n}]:{PORT}")
+                    format!("[{n}]:{port}")
                 } else {
-                    format!("{n}:{PORT}")
+                    format!("{n}:{port}")
                 }
             })
             .collect();
         Ok((
             Self {
                 hosts,
+                listen,
                 clients,
                 hashes: settings.hashes,
             },
@@ -178,16 +218,25 @@ impl Access {
             return false;
         };
         self.clients.contains(&peer.to_canonical())
-            && self.hosts.iter().any(|a| a.eq_ignore_ascii_case(host))
-            && h.get("origin").is_none_or(|o| {
-                o.as_bytes()
-                    .eq_ignore_ascii_case(format!("http://{host}").as_bytes())
+            && self.hosts.iter().any(|a| {
+                let matches = |value: &str| {
+                    a.eq_ignore_ascii_case(value)
+                        || a.strip_suffix(":80")
+                            .is_some_and(|name| name.eq_ignore_ascii_case(value))
+                };
+                matches(host)
+                    && h.get("origin").is_none_or(|o| {
+                        o.to_str()
+                            .ok()
+                            .and_then(|origin| origin.strip_prefix("http://"))
+                            .is_some_and(matches)
+                    })
             })
     }
 }
 
 pub async fn login(
-    State(s): State<Arc<Service>>,
+    axum::Extension(session): axum::Extension<Session>,
     axum::Extension(access): axum::Extension<Arc<Access>>,
     Json(body): Json<Value>,
 ) -> std::result::Result<Json<Value>, StatusCode> {
@@ -196,8 +245,7 @@ pub async fn login(
         .filter(|p| !p.is_empty() && p.len() <= 1024)
         .ok_or(StatusCode::UNAUTHORIZED)?
         .to_owned();
-    let token = s
-        .token
+    let token = session
         .read()
         .unwrap()
         .clone()
@@ -222,7 +270,7 @@ pub async fn login(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     };
-    if !valid {
+    if !valid || session.read().unwrap().is_none() {
         return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(Json(json!({"token":token})))

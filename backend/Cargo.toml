@@ -10,7 +10,9 @@ tower-http={version="0.6",features=["fs"]}
 serde={version="1",features=["derive"]}
 serde_json="1"
 tokio={version="1",features=["full"]}
+percent-encoding="2"
 reqwest={version="0.12",default-features=false,features=["rustls-tls","gzip","socks","stream"]}
+rustls={version="0.23",default-features=false,features=["std"]}
 chrono="0.4"
 log="0.4"
 thiserror="2"
@@ -20,7 +22,7 @@ libc="0.2"
 mime_guess="2"
 windows-sys={version="0.61",features=["Win32_UI_Shell","Win32_UI_WindowsAndMessaging","Win32_Foundation","Win32_Globalization","Win32_System_Threading","Win32_System_Registry","Win32_System_Console","Win32_System_Com","Win32_System_SystemInformation"]}
 [features]
-desktop = ["dep:nsh-core","dep:nsh-base","dep:nsh-windows-app","dep:nsh-platform-windows","dep:nsh-linux-app","dep:nsh-platform-linux","dep:nsh-macos-app","dep:nsh-platform-macos"]
+desktop = ["dep:dispatch2","dep:objc2","dep:objc2-app-kit","dep:nsh-core","dep:nsh-base","dep:nsh-windows-app","dep:nsh-platform-windows","dep:nsh-linux-app","dep:nsh-platform-linux","dep:nsh-macos-app","dep:nsh-platform-macos"]
 [dependencies.nsh-core]
 version="=0.11.1"
 optional=true
@@ -35,6 +37,9 @@ nsh-platform-windows={ version="=0.11.1", default-features=false, optional=true 
 nsh-linux-app={ version="=0.11.1", default-features=false, optional=true, features=["js","editor","highlight","svg","net","webp"] }
 nsh-platform-linux={ version="=0.11.1", default-features=false, optional=true }
 [target.'cfg(target_os="macos")'.dependencies]
+dispatch2={version="0.3",optional=true}
+objc2={version="0.6",optional=true}
+objc2-app-kit={version="0.3",default-features=false,features=["std","NSApplication","NSRunningApplication"],optional=true}
 nsh-macos-app={ version="=0.11.1", default-features=false, optional=true, features=["js","editor","highlight","svg"] }
 nsh-platform-macos={ version="=0.11.1", default-features=false, optional=true }
 [profile.release]

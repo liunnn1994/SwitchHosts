@@ -61,16 +61,21 @@ export function Tool(p: Button & { small?: boolean }) {
     </View>
   );
 }
-export function Choice(p: Button & { danger?: boolean }) {
+export function Choice(p: Button & { danger?: boolean; disabled?: boolean }) {
   return (
     <MenuItem
       accessibilityLabel={p.label}
       destructive={p.danger}
-      onSelect={() => p.run()}
-      class="flex-row items-center gap-2 px-3 py-2 rounded-md hover:bg-muted"
+      disabled={p.disabled}
+      onSelect={() => {
+        if (!p.disabled) p.run();
+      }}
+      class="flex-row items-center gap-2 px-3 py-2 rounded-md hover:bg-muted disabled:opacity-50"
     >
       <Glyph icon={p.icon} danger={p.danger} small />
-      <Text class={p.danger ? "text-sm text-rose-600 dark:text-rose-400" : "text-sm text-foreground"}>
+      <Text
+        class={p.danger ? "text-sm text-rose-600 dark:text-rose-400" : "text-sm text-foreground"}
+      >
         {p.label}
       </Text>
     </MenuItem>

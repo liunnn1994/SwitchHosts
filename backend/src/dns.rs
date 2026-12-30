@@ -43,30 +43,25 @@ pub enum DnsError {
     InvalidTemplate,
 }
 
-impl std::fmt::Display for DnsError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl DnsError {
+    pub fn code(&self) -> &'static str {
         match self {
-            DnsError::Timeout => write!(f, "DNS query timed out. Please retry."),
-            DnsError::Network => {
-                write!(
-                    f,
-                    "DNS network request failed. The DNS service can be changed in Preferences."
-                )
-            }
-            DnsError::HttpStatus(status) => write!(f, "DNS service returned HTTP {status}."),
-            DnsError::Parse => write!(f, "DNS service returned an invalid response."),
-            DnsError::BadStatus(s) => write!(
-                f,
-                "DNS server returned status {s}. The DNS service can be changed in Preferences."
-            ),
-            DnsError::NoARecord => write!(f, "Domain has no IPv4 (A) records."),
-            DnsError::InvalidProvider => {
-                write!(f, "Unknown DNS provider. Fix it in Preferences.")
-            }
-            DnsError::InvalidTemplate => write!(
-                f,
-                "Custom DoH template must be an HTTP(S) URL containing the {{domain}} placeholder."
-            ),
+            Self::Timeout => "dns_timeout",
+            Self::Network => "dns_network",
+            Self::HttpStatus(_) => "dns_http",
+            Self::Parse => "dns_parse",
+            Self::BadStatus(_) => "dns_status",
+            Self::NoARecord => "dns_no_ipv4",
+            Self::InvalidProvider => "dns_provider",
+            Self::InvalidTemplate => "dns_template",
+        }
+    }
+
+    fn status(&self) -> Option<i64> {
+        match self {
+            Self::HttpStatus(status) => Some((*status).into()),
+            Self::BadStatus(status) => Some(*status),
+            _ => None,
         }
     }
 }
@@ -129,6 +124,41 @@ pub fn provider_by_id(id: &str, custom_template: &str) -> Result<DohProvider, Dn
     Err(DnsError::InvalidProvider)
 }
 
+/// Match extractDomain in hostsFn.ts. Reject ambiguous input before the URL
+/// parser can discard whitespace or interpret a backslash as a path separator.
+pub fn extract_domain(raw: &str) -> Option<String> {
+    let text = raw.trim();
+    if text.is_empty() || text.contains('\\') || text.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if is_valid_domain(text) {
+        return Some(text.to_ascii_lowercase());
+    }
+    let scheme = text
+        .split_once("://")
+        .map(|(scheme, _)| scheme)
+        .filter(|s| {
+            s.starts_with(|c: char| c.is_ascii_alphabetic())
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"+.-".contains(&c))
+        });
+    let url = if let Some(scheme) = scheme {
+        if !matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "http" | "https" | "ftp" | "ws" | "wss"
+        ) {
+            return None;
+        }
+        reqwest::Url::parse(text)
+    } else {
+        reqwest::Url::parse(&format!("https://{text}"))
+    }
+    .ok()?;
+    let host = url.host_str()?;
+    let name = host.strip_suffix('.').unwrap_or(host);
+    is_valid_domain(name).then(|| name.to_ascii_lowercase())
+}
+
 /// Validate a bare domain name (no scheme, no path). Must stay in sync
 /// with `isValidDomain` in `src/common/hostsFn.ts`.
 pub fn is_valid_domain(s: &str) -> bool {
@@ -166,7 +196,11 @@ pub fn is_valid_domain(s: &str) -> bool {
     if tld.len() < 2 {
         return false;
     }
-    if s.parse::<std::net::IpAddr>().is_ok() {
+    if labels.len() == 4
+        && labels
+            .iter()
+            .all(|label| label.len() <= 3 && label.bytes().all(|c| c.is_ascii_digit()))
+    {
         return false;
     }
     true
@@ -352,30 +386,183 @@ pub struct DomainResult {
     pub last_success_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_status: Option<i64>,
 }
 
-/// Read older single-domain entries as a cache on the first batch refresh.
-/// Only IPv4 mapping lines for configured domains are eligible, so a removed
-/// domain can never leak back into the regenerated hosts file.
+pub fn valid_domain_fields(node: &Value) -> bool {
+    ["source", "url", "domain_refresh_status"]
+        .iter()
+        .all(|key| node.get(*key).is_none_or(Value::is_string))
+        && node.get("domains").is_none_or(|names| {
+            names
+                .as_array()
+                .is_some_and(|rows| rows.iter().all(Value::is_string))
+        })
+        && node.get("domain_results").is_none_or(|results| {
+            results.as_array().is_some_and(|rows| {
+                rows.iter()
+                    .all(|row| row.is_object() && DomainResult::deserialize(row).is_ok())
+            })
+        })
+}
+
+impl DomainResult {
+    fn usable(&self) -> bool {
+        matches!(self.status, DomainStatus::Resolved | DomainStatus::Stale) && !self.ips.is_empty()
+    }
+}
+
+fn matching_results(rows: &[Value], names: &[String]) -> HashMap<String, DomainResult> {
+    let targets: HashSet<&str> = names.iter().map(String::as_str).collect();
+    let mut results = HashMap::new();
+    for row in rows {
+        let Ok(mut result) = DomainResult::deserialize(row) else {
+            continue;
+        };
+        let Some(name) = extract_domain(&result.domain) else {
+            continue;
+        };
+        if !targets.contains(name.as_str()) {
+            continue;
+        }
+        result.domain = name.clone();
+        if !result.usable() {
+            result.status = DomainStatus::Failed;
+            result.ips.clear();
+        }
+        results.entry(name).or_insert(result);
+    }
+    results
+}
+
+/// DNS text is generated data. Never apply unverified body text from a backup or directory.
+pub fn sync_domain_target(node: &mut serde_json::Map<String, Value>, content: &mut String) {
+    if node.get("source").and_then(Value::as_str) != Some("domain") {
+        return;
+    }
+    node.remove("custom_ca_pem");
+    node.remove("ignore_certificate_errors");
+    let mut names = Vec::new();
+    if let Some(list) = node.get_mut("domains").and_then(Value::as_array_mut) {
+        let mut seen = HashSet::new();
+        list.retain_mut(|entry| {
+            let Some(raw) = entry.as_str() else {
+                return false;
+            };
+            if raw.trim().is_empty() {
+                return false;
+            }
+            let Some(name) = extract_domain(raw) else {
+                return true; // Keep invalid inputs editable without accepting their cache.
+            };
+            if !seen.insert(name.clone()) {
+                return false;
+            }
+            *entry = Value::String(name.clone());
+            names.push(name);
+            true
+        });
+        let first = list
+            .first()
+            .cloned()
+            .unwrap_or_else(|| Value::String(String::new()));
+        node.insert("url".into(), first);
+    } else if let Some(name) = node
+        .get("url")
+        .and_then(Value::as_str)
+        .and_then(extract_domain)
+    {
+        names.push(name);
+    }
+
+    if names.is_empty() {
+        content.clear();
+        node.remove("domain_results");
+        node.remove("domain_refresh_status");
+        crate::model::clear_refresh_times(node);
+        return;
+    }
+    let rows = node.get("domain_results").and_then(Value::as_array);
+    let legacy = rows.is_none();
+    let mut matching = if let Some(rows) = rows {
+        matching_results(rows, &names)
+    } else {
+        if content.contains("\r\n") {
+            *content = content.replace("\r\n", "\n");
+        }
+        legacy_cache(node, &names, content)
+    };
+    let results: Vec<_> = names
+        .iter()
+        .filter_map(|name| matching.remove(name))
+        .collect();
+    // A fresh subscription has no body. A normal failed lookup generates only comments.
+    if !results.iter().any(DomainResult::usable) {
+        let unverified =
+            !content.is_empty() && *content != build_batch_hosts_content(&results, "cache");
+        let missing_cache = results.is_empty()
+            && (node.contains_key("domain_refresh_status")
+                || (legacy
+                    && (node.contains_key("last_refresh")
+                        || node.contains_key("last_refresh_ms"))));
+        if unverified || missing_cache {
+            node.insert("auto".into(), Value::Bool(false));
+            node.remove("domain_refresh_status");
+            crate::model::clear_refresh_times(node);
+        }
+        if results.is_empty() && legacy {
+            content.clear();
+            return;
+        }
+    }
+    if results.len() != names.len() {
+        node.remove("domain_refresh_status");
+    } else if node.contains_key("domain_refresh_status") {
+        node.insert(
+            "domain_refresh_status".into(),
+            Value::from(domain_refresh_status(&results)),
+        );
+    }
+    // Retain the provider label only when the entire generated body matches.
+    let provider = content
+        .lines()
+        .filter_map(|line| line.strip_prefix("# Resolved via "))
+        .find(|label| *label != STALE_LABEL && !label.contains('\r'))
+        .unwrap_or("cache");
+    if *content != build_batch_hosts_content(&results, provider) {
+        *content = build_batch_hosts_content(&results, "cache");
+    }
+    node.insert("domain_results".into(), serde_json::json!(results));
+}
+
 pub fn cached_domain_results(
     snapshot: &Value,
     domains: &[String],
     content: &str,
 ) -> HashMap<String, DomainResult> {
-    let mut cached = HashMap::new();
-    if let Some(results) = snapshot.get("domain_results").and_then(Value::as_array) {
-        for value in results {
-            if let Ok(mut result) = serde_json::from_value::<DomainResult>(value.clone()) {
-                result.domain = result.domain.to_ascii_lowercase();
-                if domains.contains(&result.domain) && !result.ips.is_empty() {
-                    cached.insert(result.domain.clone(), result);
-                }
-            }
-        }
+    // Once metadata exists, never resurrect an IP from the legacy body.
+    if let Some(rows) = snapshot.get("domain_results") {
+        let mut cached = matching_results(
+            rows.as_array().map(Vec::as_slice).unwrap_or_default(),
+            domains,
+        );
+        cached.retain(|_, row| row.usable());
+        return cached;
     }
-    // Metadata is authoritative once present; do not resurrect an old line
-    // that a previous refresh intentionally removed.
-    if snapshot.get("domain_results").is_some() {
+    snapshot
+        .as_object()
+        .map(|node| legacy_cache(node, domains, content))
+        .unwrap_or_default()
+}
+
+fn legacy_cache(
+    snapshot: &serde_json::Map<String, Value>,
+    domains: &[String],
+    content: &str,
+) -> HashMap<String, DomainResult> {
+    let mut cached = HashMap::new();
+    if content.contains('\r') {
         return cached;
     }
     // URL subscriptions can contain arbitrary (including commented) hosts
@@ -424,6 +611,7 @@ pub fn cached_domain_results(
                         .map(str::to_owned),
                     last_success_ms: snapshot.get("last_refresh_ms").and_then(Value::as_i64),
                     error: None,
+                    error_status: None,
                 });
             // The old resolver could return duplicate A records. Preserve
             // their exact sequence until the generated content is verified.
@@ -459,13 +647,15 @@ pub fn merge_domain_results(
                 last_success: Some(stamp.into()),
                 last_success_ms: Some(now_ms),
                 error: None,
+                error_status: None,
             },
             attempt => {
-                let error = attempt.err().unwrap_or(DnsError::NoARecord).to_string();
-                if let Some(previous) = cached.get(domain).filter(|result| !result.ips.is_empty()) {
+                let error = attempt.err().unwrap_or(DnsError::NoARecord);
+                if let Some(previous) = cached.get(domain).filter(|result| result.usable()) {
                     DomainResult {
                         status: DomainStatus::Stale,
-                        error: Some(error),
+                        error: Some(error.code().into()),
+                        error_status: error.status(),
                         ..previous.clone()
                     }
                 } else {
@@ -475,7 +665,8 @@ pub fn merge_domain_results(
                         status: DomainStatus::Failed,
                         last_success: None,
                         last_success_ms: None,
-                        error: Some(error),
+                        error: Some(error.code().into()),
+                        error_status: error.status(),
                     }
                 }
             }
@@ -497,20 +688,22 @@ pub fn domain_refresh_status(results: &[DomainResult]) -> &'static str {
     }
 }
 
+const STALE_LABEL: &str = "previous successful lookup (cached)";
+
 /// Keep generated content stable when only attempt timestamps or error text
 /// change. Those details belong in the manifest, not the system hosts file.
 pub fn build_batch_hosts_content(results: &[DomainResult], provider_label: &str) -> String {
     results
         .iter()
         .map(|result| {
-            if result.ips.is_empty() {
+            if !result.usable() {
                 format!(
                     "# Source: domain {}\n# No successful IPv4 resolution yet\n",
                     result.domain
                 )
             } else {
                 let label = if result.status == DomainStatus::Stale {
-                    "previous successful lookup (cached)"
+                    STALE_LABEL
                 } else {
                     provider_label
                 };
@@ -525,6 +718,28 @@ pub fn build_batch_hosts_content(results: &[DomainResult], provider_label: &str)
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn dns_failure_codes_and_status_are_replaced_on_each_attempt() {
+        let domains = ["a.test".to_owned()];
+        let mut cache = HashMap::new();
+        for (err, code, status) in [
+            (DnsError::HttpStatus(503), "dns_http", Some(503)),
+            (DnsError::BadStatus(3), "dns_status", Some(3)),
+            (DnsError::Timeout, "dns_timeout", None),
+            (DnsError::Network, "dns_network", None),
+            (DnsError::NoARecord, "dns_no_ipv4", None),
+            (DnsError::Parse, "dns_parse", None),
+        ] {
+            let result = merge_domain_results(&domains, vec![Err(err)], &cache, "now", 1).remove(0);
+            assert_eq!(result.error.as_deref(), Some(code));
+            assert_eq!(result.error_status, status);
+            let mut row = result;
+            row.ips = vec![Ipv4Addr::LOCALHOST];
+            row.status = DomainStatus::Stale;
+            cache.insert(domains[0].clone(), row);
+        }
+    }
 
     fn assert_persisted_error_is_safe(error: DnsError, private_parts: &[&str]) {
         let results = merge_domain_results(
@@ -765,6 +980,46 @@ mod tests {
         .await
         .expect("outstanding request connections should be closed");
         server.abort();
+    }
+
+    #[test]
+    fn large_cache_matches_only_configured_names_and_keeps_first_result() {
+        let names: Vec<_> = (0..4000).map(|i| format!("d{i}.test")).collect();
+        let mut rows: Vec<_> = names
+            .iter()
+            .rev()
+            .map(|name| {
+                json!({
+                    "domain":name, "status":"resolved", "ips":["192.0.2.1"]
+                })
+            })
+            .collect();
+        for domain in ["removed.test", "D0.test"] {
+            rows.push(json!({"domain":domain,"status":"stale","ips":["192.0.2.2"]}));
+        }
+        let matches = matching_results(&rows, &names);
+        assert_eq!(matches.len(), names.len());
+        assert!(!matches.contains_key("removed.test"));
+        assert_eq!(matches["d0.test"].ips[0], Ipv4Addr::new(192, 0, 2, 1));
+    }
+
+    #[test]
+    fn failed_record_with_an_ip_is_never_a_fallback_or_mapping() {
+        let row: DomainResult = serde_json::from_value(
+            json!({"domain":"a.test","status":"failed","ips":["192.0.2.3"]}),
+        )
+        .unwrap();
+        let names = vec![row.domain.clone()];
+        let snapshot = json!({"source":"domain","domain_results":[row]});
+        assert!(cached_domain_results(&snapshot, &names, "").is_empty());
+        assert!(
+            !build_batch_hosts_content(std::slice::from_ref(&row), "DoH").contains("192.0.2.3")
+        );
+        let cache = HashMap::from([(row.domain.clone(), row)]);
+        let merged =
+            merge_domain_results(&names, vec![Err(DnsError::NoARecord)], &cache, "later", 1);
+        assert_eq!(merged[0].status, DomainStatus::Failed);
+        assert!(merged[0].ips.is_empty());
     }
 
     #[test]

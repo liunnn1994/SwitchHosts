@@ -23,7 +23,7 @@
 
 use super::elevation::write_with_elevation;
 use super::error::HostsApplyError;
-use crate::hosts_text;
+use crate::hosts_text::{self, normalize_line_endings};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -316,10 +316,6 @@ fn system_windows_dir() -> Result<PathBuf, HostsApplyError> {
 }
 
 // ---- line ending normalisation ---------------------------------------------
-
-fn normalize_line_endings(s: &str) -> String {
-    s.replace("\r\n", "\n").replace('\r', "\n")
-}
 
 #[cfg(target_os = "windows")]
 fn restore_line_endings(s: &str) -> String {

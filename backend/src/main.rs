@@ -28,7 +28,7 @@ use model::*;
 use serde_json::{Value, json};
 #[cfg(any(windows, test))]
 use std::path::Path;
-use std::{fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{fs, path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
 #[cfg(not(embedded_windows))]
 use tower_http::services::ServeDir;
@@ -36,21 +36,26 @@ include!("helper.rs");
 
 struct Service {
     store: Mutex<Store>,
-    token: std::sync::RwLock<Option<String>>,
-    hook: String,
+    hook: Mutex<String>,
 }
 impl Service {
-    async fn run(&self, mut a: Value) -> Result<Value> {
-        if a["action"] == "refresh"
-            || a["action"] == "fetchBackup"
-            || ((a["action"] == "create" || a["action"] == "update") && a["type"] == "remote")
-        {
-            self.fetch(&mut a).await?;
-            if a["action"] == "fetchBackup" {
-                return Ok(serde_json::from_str(a["text"].as_str().ok_or("无效备份")?)?);
-            }
+    async fn run(&self, a: Value) -> Result<Value> {
+        self.dispatch(a, false).await
+    }
+    async fn dispatch(&self, mut a: Value, desktop: bool) -> Result<Value> {
+        if a["action"] == "refresh" {
+            let (snapshot, _) = self.refresh_one(a, desktop, None).await?;
+            return Ok(snapshot);
         }
-        let mut s = self.store.lock().await;
+        if a["action"] == "fetchBackup" {
+            let download = remote::Download::new(&*self.store.lock().await, a.clone());
+            download.fetch(&mut a, desktop).await?;
+            return Ok(serde_json::from_str(
+                a["text"].as_str().ok_or("invalid_backup")?,
+            )?);
+        }
+        let mut store = self.store.lock().await;
+        let s = &mut *store;
         if a["action"] == "state"
             && a["rev"] == s.data.rev
             && a["pendingId"].is_null()
@@ -60,15 +65,22 @@ impl Service {
             return Ok(json!({"rev":s.data.rev,"system":system}));
         }
         if a["action"] == "preview" {
-            let d = import::parse(&serde_json::to_vec(&a["backup"])?)?;
-            return Ok(json!({"root":d.root,"entries":d.contents,"rev":s.data.rev}));
+            let d = import::preview(&serde_json::to_vec(&a["backup"])?)?;
+            return Ok(
+                json!({"root":d.root,"entries":d.contents,"missing":d.missing,"rev":s.data.rev}),
+            );
         }
         if a["action"] == "export" {
             return Ok(s.data.backup());
         }
-        if a["action"] != "state"
-            && s.change(&a)?
-            && let Some(result) = hook::run(&self.hook).await
+        if a["action"] != "state" {
+            self.commit(s, &a, desktop).await?;
+        }
+        s.snapshot()
+    }
+    async fn commit(&self, s: &mut Store, a: &Value, desktop: bool) -> Result<()> {
+        if s.change(a, desktop)?
+            && let Some(result) = hook::run(&*self.hook.lock().await).await
         {
             s.data.commands.insert(0, json!(result));
             s.data.commands.truncate(200);
@@ -76,72 +88,18 @@ impl Service {
                 eprintln!("保存命令历史失败 {error}")
             }
         }
-        s.snapshot()
-    }
-    async fn refresh(&self) {
-        fn due(list: &[Value], ids: &mut Vec<(String, Value)>, startup: bool) {
-            for n in list {
-                let sec = n["refresh_interval"].as_i64().unwrap_or(0);
-                if n["type"] == "remote"
-                    && n["auto"] == true
-                    && (startup
-                        || (sec > 0
-                            && chrono::Utc::now()
-                                .timestamp_millis()
-                                .saturating_sub(n["last_refresh_ms"].as_i64().unwrap_or(0))
-                                >= sec.saturating_mul(1000)))
-                {
-                    ids.push((n["id"].as_str().unwrap().into(), n["last_refresh"].clone()))
-                }
-                if let Some(c) = n["children"].as_array() {
-                    due(c, ids, startup)
-                }
-            }
-        }
-        let mut first = true;
-        let mut retry = std::collections::HashMap::new();
-        loop {
-            if !first {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-            let mut ids = vec![];
-            {
-                let s = self.store.lock().await;
-                if !first || s.data.startup {
-                    due(&s.data.root, &mut ids, first);
-                }
-            }
-            first = false;
-            for (id, stamp) in ids {
-                if retry
-                    .get(&id)
-                    .is_some_and(|time: &std::time::Instant| time.elapsed().as_secs() < 60)
-                {
-                    continue;
-                }
-                // A preceding download may have taken long enough for a manual refresh.
-                let Some(rev) = self.store.lock().await.data.queued_refresh_rev(&id, &stamp) else {
-                    continue;
-                };
-                if let Err(e) = self
-                    .run(json!({"action":"refresh","id":id,"rev":rev}))
-                    .await
-                {
-                    retry.insert(id.clone(), std::time::Instant::now());
-                    eprintln!("订阅更新失败 {id} {e}")
-                }
-            }
-        }
+        Ok(())
     }
 }
 async fn legacy(
     State(s): State<Arc<Service>>,
+    axum::Extension(session): axum::Extension<Session>,
     headers: HeaderMap,
     uri: axum::http::Uri,
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> std::result::Result<axum::response::Response, (StatusCode, String)> {
     use axum::response::IntoResponse;
-    authorize(&s, &headers)?;
+    authorize(&session, &headers)?;
     let store = s.store.lock().await;
     if uri.path() == "/api/list" {
         fn flatten(nodes: &[Value], out: &mut Vec<Value>) {
@@ -158,44 +116,127 @@ async fn legacy(
         flatten(&store.data.root, &mut data);
         return Ok(Json(json!({"success":true,"data":data})).into_response());
     }
-    let id = q
-        .get("id")
-        .ok_or((StatusCode::BAD_REQUEST, "bad id".into()))?;
-    let n =
-        tree::find_node(&store.data.root, id).ok_or((StatusCode::NOT_FOUND, "not found".into()))?;
+    let refresh = uri.path() == "/api/refresh";
+    let Some(id) = q.get("id").filter(|id| !id.is_empty()) else {
+        if refresh {
+            return Ok(refresh_error("bad_id", "Missing query parameter: id"));
+        }
+        return Err((StatusCode::BAD_REQUEST, "bad id".into()));
+    };
+    let Some(n) = tree::find_node(&store.data.root, id) else {
+        if refresh {
+            return Ok(refresh_error("invalid_id", "Profile not found"));
+        }
+        return Err((StatusCode::NOT_FOUND, "not found".into()));
+    };
     let rev = store.data.rev;
-    let text = store.data.entries.get(id).cloned();
     drop(store);
-    let toggle = uri.path() == "/api/toggle";
-    let v=s.run(json!({"action":if toggle{"toggle"}else{"refresh"},"id":id,"rev":rev,"on":n["on"]!=true})).await.map_err(|e|(StatusCode::BAD_REQUEST,e.to_string()))?;
-    if toggle {
+    if !refresh {
+        s.run(json!({"action":"toggle","id":id,"rev":rev,"on":n["on"]!=true}))
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
         return Ok("ok".into_response());
     }
-    Ok(Json(json!({"success":true,"changed":text.as_deref()!=v["entries"][id].as_str(),"data":tree::find_node(v["root"].as_array().unwrap(),id)})).into_response())
+    if n["type"] != "remote" {
+        return Ok(refresh_error("not_remote", "Profile is not remote"));
+    }
+    if n["source"] != "domain" && n["url"].as_str().is_none_or(|s| s.trim().is_empty()) {
+        return Ok(refresh_error("no_url", "Missing subscription URL"));
+    }
+    let action = json!({"action":"refresh","id":id,"rev":rev});
+    let (v, changed) = match s.refresh_one(action, false, None).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            use remote::RefreshError::*;
+            let message = error.to_string();
+            let (code, changed, data, rollback) = match error {
+                Changed => return Ok(refresh_error("source_changed", &message)),
+                InvalidUrl => return Ok(refresh_error("invalid_url", &message)),
+                Fetch(_) => return Ok(refresh_error("fetch_failed", &message)),
+                Storage(_) => return Ok(refresh_error("storage_failed", &message)),
+                Snapshot { data, changed, .. } => ("snapshot_failed", changed, data, None),
+                Apply(_) => ("apply_failed", false, n, None),
+                RolledBack(_) => ("storage_failed", false, n, Some(true)),
+                RollbackFailed(_) => ("rollback_failed", false, n, Some(false)),
+            };
+            let mut reply = json!({"success":false,"code":code,"message":message,"changed":changed,"data":data});
+            if let Some(rolled_back) = rollback {
+                reply["rolledBack"] = json!(rolled_back);
+            }
+            return Ok(Json(reply).into_response());
+        }
+    };
+    let Some(data) = tree::find_node(v["root"].as_array().unwrap(), id) else {
+        return Ok(refresh_error("invalid_id", "Profile not found"));
+    };
+    Ok(Json(refresh_reply(data, changed)).into_response())
+}
+fn refresh_error(code: &str, message: &str) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    Json(json!({"success":false,"code":code,"message":message})).into_response()
+}
+fn refresh_reply(data: Value, changed: bool) -> Value {
+    let mut reply = json!({"success":true,"changed":changed,"data":data});
+    let (code, message) = match data["domain_refresh_status"].as_str() {
+        Some("partial") => ("domain_partial", "Some domains failed to resolve"),
+        Some("failed") => ("domain_failed", "All domains failed to resolve"),
+        _ => return reply,
+    };
+    reply["success"] = json!(false);
+    reply["code"] = json!(code);
+    reply["message"] = json!(message);
+    reply
 }
 async fn api(
     State(s): State<Arc<Service>>,
+    axum::Extension(session): axum::Extension<Session>,
     headers: HeaderMap,
     Json(a): Json<Value>,
 ) -> std::result::Result<Json<Value>, (StatusCode, String)> {
-    authorize(&s, &headers)?;
+    authorize(&session, &headers)?;
     s.run(a)
         .await
         .map(Json)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
 }
-fn authorize(s: &Service, headers: &HeaderMap) -> std::result::Result<(), (StatusCode, String)> {
+type Session = Arc<std::sync::RwLock<Option<String>>>;
+fn authorize(
+    session: &Session,
+    headers: &HeaderMap,
+) -> std::result::Result<(), (StatusCode, String)> {
     if headers
         .get("x-switchhosts")
-        .is_none_or(|h| s.token.read().unwrap().as_deref().map(str::as_bytes) != Some(h.as_bytes()))
+        .is_none_or(|h| session.read().unwrap().as_deref().map(str::as_bytes) != Some(h.as_bytes()))
     {
-        return Err((StatusCode::UNAUTHORIZED, "请检查服务访问码".into()));
+        return Err((StatusCode::UNAUTHORIZED, "invalid_password".into()));
     }
     Ok(())
 }
 fn main() -> std::process::ExitCode {
     if maybe_run_as_elevation_helper() {
         return std::process::ExitCode::SUCCESS;
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|v| v == "--repair-groups")
+    {
+        #[cfg(all(windows, feature = "desktop"))]
+        desktop::console();
+        let args = std::env::args_os()
+            .skip(2)
+            .map(PathBuf::from)
+            .collect::<Vec<_>>();
+        let [source, destination] = args.as_slice() else {
+            eprintln!("--repair-groups <原数据目录> <新目录>");
+            return std::process::ExitCode::FAILURE;
+        };
+        return match repair_groups(source, destination) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
     }
     #[cfg(all(windows, feature = "desktop"))]
     let web = std::env::args_os().any(|a| a == "--web");
@@ -237,19 +278,6 @@ async fn start(settings: Option<web::Settings>, sandbox: bool) -> Result<std::pr
     }
     builder.create(&dir)?;
     let file = dir.join(if sandbox { "sandbox.json" } else { "data.json" });
-    let lock = fs::File::options()
-        .read(true)
-        .append(true)
-        .create(true)
-        .open(file.with_extension("lock"))?;
-    lock.try_lock()
-        .map_err(|e| format!("无法锁定配置，请检查是否已打开 SwitchHosts ({e})"))?;
-    let mut data: Data = if file.try_exists()? {
-        serde_json::from_slice(&fs::read(&file)?)?
-    } else {
-        Data::default()
-    };
-    data.validate()?;
     let target = if sandbox {
         let path = dir.join("sandbox.hosts");
         if !path.try_exists()? {
@@ -259,17 +287,28 @@ async fn start(settings: Option<web::Settings>, sandbox: bool) -> Result<std::pr
     } else {
         hosts_apply::write::system_hosts_path()?
     };
+    #[cfg(feature = "desktop")]
+    let (store, recovery) = desktop::location(file, target, settings.is_none() && !sandbox)?;
+    #[cfg(not(feature = "desktop"))]
+    let store = Store::open(file, target, OpenMode::Startup)?;
+    let mut store = store;
+    store.standalone_web = settings.is_some();
     let s = Arc::new(Service {
-        token: Default::default(),
-        store: Mutex::new(Store { file, data, target }),
-        hook: if sandbox {
+        store: Mutex::new(store),
+        hook: Mutex::new(if sandbox {
             String::new()
         } else {
-            std::env::var("SWH_AFTER_APPLY").unwrap_or_default()
-        },
+            #[allow(unused_mut)]
+            let mut command = std::env::var("SWH_AFTER_APPLY").unwrap_or_default();
+            #[cfg(feature = "desktop")]
+            if settings.is_none() && desktop::command_file()?.try_exists()? {
+                command = fs::read_to_string(desktop::command_file()?)?;
+            }
+            command
+        }),
     });
     let server = if let Some(settings) = settings {
-        Some(listen(s.clone(), settings).await?)
+        Some(prepare_listener(s.clone(), settings, None).await?())
     } else {
         None
     };
@@ -287,35 +326,44 @@ async fn start(settings: Option<web::Settings>, sandbox: bool) -> Result<std::pr
         return Ok(std::process::ExitCode::SUCCESS);
     }
     #[cfg(feature = "desktop")]
-    return desktop::run(s);
+    return desktop::run(s, recovery);
     #[cfg(not(feature = "desktop"))]
     Err("此构建只支持 --web".into())
 }
 
 struct Server {
-    service: Arc<Service>,
+    #[cfg(feature = "desktop")]
+    access: Arc<web::Access>,
+    session: Session,
     code: Option<String>,
     urls: Vec<String>,
     close: tokio::sync::watch::Sender<()>,
     tasks: tokio::task::JoinSet<std::io::Result<()>>,
 }
 impl Server {
-    async fn stop(mut self) -> Result<()> {
-        self.service.token.write().unwrap().take();
+    fn revoke(&self) {
+        self.session.write().unwrap().take();
         let _ = self.close.send(());
+    }
+    async fn stop(mut self) -> Result<()> {
+        self.revoke();
         while let Some(task) = self.tasks.join_next().await {
             task??;
         }
         Ok(())
     }
 }
-async fn listen(s: Arc<Service>, settings: web::Settings) -> Result<Server> {
+async fn prepare_listener(
+    s: Arc<Service>,
+    settings: web::Settings,
+    active: Option<Arc<web::Access>>,
+) -> Result<impl FnOnce() -> Server> {
     #[cfg(embedded_windows)]
     let web = embedded::web();
     #[cfg(not(embedded_windows))]
     let web = web_files()?;
-    let (access, sockets) = web::Access::prepare(settings).await?;
-    Ok(serve(s, web, sockets, access))
+    let (access, sockets) = web::Access::prepare(settings, active.as_deref()).await?;
+    Ok(move || serve(s, web, sockets, access))
 }
 #[cfg(not(embedded_windows))]
 fn web_files() -> Result<Router<Arc<Service>>> {
@@ -326,7 +374,7 @@ fn web_files() -> Result<Router<Arc<Service>>> {
         .map(PathBuf::from)
         .unwrap_or_else(|| base.join("web/SwitchHosts"));
     if !web.join("index.html").is_file() {
-        return Err(format!("找不到 Web 资源 {}", web.display()).into());
+        return Err(format!("missing_web_assets: {}", web.display()).into());
     }
     Ok(Router::new().fallback_service(ServeDir::new(web)))
 }
@@ -343,7 +391,7 @@ fn serve(
         .collect();
     let token = nonce();
     let code = access.hashes.is_empty().then(|| token.clone());
-    *s.token.write().unwrap() = Some(token);
+    let session: Session = Arc::new(Some(token).into());
     let access = Arc::new(access);
     let app = web
         .route(
@@ -354,9 +402,10 @@ fn serve(
         .route("/api/list", get(legacy))
         .route("/api/toggle", get(legacy))
         .route("/api/refresh", get(legacy))
+        .layer(axum::Extension(session.clone()))
         .layer(axum::Extension(access.clone()))
         .layer(axum::middleware::from_fn_with_state(
-            access,
+            access.clone(),
             |State(access): State<Arc<web::Access>>,
              axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
              req: axum::extract::Request,
@@ -399,7 +448,9 @@ fn serve(
         });
     }
     Server {
-        service: s,
+        #[cfg(feature = "desktop")]
+        access,
+        session,
         code,
         urls,
         close,
