@@ -55,27 +55,27 @@ Windows 任选一个 EXE 即可。便携版 `SwitchHosts.exe` 可直接运行，
 
 ## 从源代码运行
 
-安装 [NSH 0.11.1](https://nsh.dev/docs/installation/)、mise、rustup 和 PowerShell 7。在项目根目录运行 `mise install`，使用项目固定的 Java 和 Rust 版本。原生平台在对应系统上打包。Linux 构建依赖见 `.github/workflows/desktop.yml`。
-
-### 运行验证
-
-运行 `mise run tla` 检查全部 TLA+ 模型，运行 `mise run verify` 同时执行 Rust 测试、TLC 切换路径重放、NSH 类型检查和界面测试。首次运行需要下载并校验 TLC。详见[模型范围与反例](tla/README.md)。
-
-在仓库根目录打包 Web 并启动独立服务。首次建议用沙盒，真实模式移除最后的 `--sandbox`。
+在 Windows、macOS 和 Linux 上都从仓库根目录运行以下命令。先安装 [mise](https://mise.jdx.dev/)、[rustup](https://rustup.rs/) 和 [NSH 0.11.1](https://nsh.dev/docs/installation/)。NSH 需与后端依赖版本一致，可放在 PATH 或项目的 `.tools/nsh/bin`。首次下载 TLC 需要 curl。检查并信任项目配置后执行：
 
 ```sh
-nsh package frontend --target web -o web
-SWH_WEB="$PWD/web/SwitchHosts" cargo run --manifest-path backend/Cargo.toml --locked -- --web --sandbox
+mise install
+mise tasks
 ```
 
-上面的命令用于 POSIX shell。PowerShell 先执行 `$env:SWH_WEB = (Resolve-Path web/SwitchHosts).Path`，再执行从 `cargo run` 开始的部分。桌面端使用打包脚本构建，原生模块由程序启动时注册，单独使用 `nsh run frontend` 缺少该模块。
+`mise install` 安装项目固定版本的 Java 和 Rust。任务定义在 [mise.toml](mise.toml)，开发、模型检查和打包由 [Rust xtask](xtask/src/main.rs) 实现。
 
-```sh
-cargo test --manifest-path backend/Cargo.toml --locked
-nsh check frontend
-nsh test frontend
-pwsh -File scripts/package.ps1
-```
+| 命令 | 用途 |
+| --- | --- |
+| `mise run dev` | 构建 Web 前端，启动沙盒服务，打印访问地址和认证提示。按 Ctrl+C 停止 |
+| `mise run check` | 检查 Rust 后端和前端类型 |
+| `mise run test` | 运行 xtask、后端和 NSH 界面测试 |
+| `mise run tla` | 检查全部 TLA+ 模型，也可用 `mise run tla Recovery` 指定模型 |
+| `mise run verify` | 完成上述检查、模型验证和测试，再用 TLC 生成的转换记录重放 Rust 切换逻辑 |
+| `mise run package` | 在当前操作系统上构建桌面发行包，输出到 `dist/` |
+
+开发沙盒使用独立的数据文件和 hosts 文件，默认端口为 4173，可用 `mise run dev 4174` 指定其他端口。桌面端需要由 Rust 注册原生模块，单独运行 `nsh run frontend` 无法加载该模块。
+
+发布前先执行 `mise run verify`，打包命令不会重复运行测试。首次验证会下载并校验 TLC，详见[模型范围与反例](tla/README.md)。Linux 构建依赖见 [CI 配置](.github/workflows/desktop.yml)。
 
 Windows 构建需要 Windows SDK 的 rc.exe 和 NSIS 3 的 makensis.exe，生成 `dist/SwitchHosts.exe` 和 `dist/SwitchHosts-Setup.exe`。macOS 和 Linux 生成 `dist/SwitchHosts-<platform>-portable.tar.gz`。桌面端默认启动检查更新，可在设置中关闭或手动检查。支持 NSH 已配置的签名更新源和可安装包。当前自定义构建未配置签名源，使用 `liunnn1994/SwitchHosts` 的 GitHub Releases 最新正式版和上述同名平台包，下载后退出应用再手动安装或解压。版本标签使用 `vX.Y.Z`，与 Cargo 和 NSH 版本同步。CI 构建产物需要发布到 Releases 才能被检查到。未配置 macOS 常驻特权助手。
 

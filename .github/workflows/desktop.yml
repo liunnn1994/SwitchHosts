@@ -5,6 +5,8 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  NSH_VERSION: v0.11.1
 jobs:
   verify:
     runs-on: windows-latest
@@ -22,7 +24,7 @@ jobs:
       - uses: jdx/mise-action@v3
       - uses: native-shell/setup-nsh@v1
         with:
-          version: v0.11.1
+          version: ${{ env.NSH_VERSION }}
       - run: mise run verify
   package:
     needs: verify
@@ -33,18 +35,19 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: jdx/mise-action@v3
       - uses: native-shell/setup-nsh@v1
         with:
-          version: v0.11.1
+          version: ${{ env.NSH_VERSION }}
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y clang libclang-dev build-essential pkg-config libgtk-4-dev libwebkitgtk-6.0-dev libasound2-dev libfontconfig-dev libfreetype-dev libssl-dev libvulkan1 libwayland-dev libx11-xcb-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
       - if: runner.os == 'Windows'
         run: choco install nsis -y --no-progress
-      - run: ./scripts/package.ps1
-        shell: pwsh
+      - if: runner.os != 'Windows'
+        run: mise run check ::: test
+      - run: mise run package
       - uses: actions/upload-artifact@v4
         with:
           name: SwitchHosts-${{ runner.os }}

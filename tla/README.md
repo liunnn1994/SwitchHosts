@@ -1,16 +1,16 @@
 # SwitchHosts 的 TLA+ 验证
 
-在仓库根目录执行以下命令。首次使用请检查并信任项目的 mise 配置，安装 PowerShell 7 和 rustup。完整验证还需要与 Rust 依赖匹配的 NSH 0.11.1。
+在仓库根目录执行以下命令。首次使用请检查并信任项目的 mise 配置，安装 mise、rustup 和 curl。完整验证还需要与 Rust 依赖匹配的 NSH 0.11.1。
 
-```powershell
+```sh
 mise install
 mise run tla
 mise run verify
 ```
 
-`mise run tla` 运行所有同名的 `.tla` 和 `.cfg`。单独复现某个模型可执行 `mise exec -- pwsh -NoProfile -File scripts/tla.ps1 Recovery`。TLC 会输出违反的性质、状态序列和出错行，脚本会以失败状态退出。每次修改后先复跑对应模型，再执行完整验证。
+`mise run tla` 运行所有同名的 `.tla` 和 `.cfg`。单独复现某个模型可执行 `mise run tla Recovery`。TLC 会输出违反的性质、状态序列和出错行，脚本会以失败状态退出。每次修改后先复跑对应模型，再执行完整验证。
 
-脚本下载 [TLC 1.8.0](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0)，每次启动前校验固定的 SHA-256。离线使用时可把同版本的 `tla2tools.jar` 放入 `backend/target/tla/`。校验值在 `scripts/tla.ps1` 中。运行时只写构建缓存和测试临时文件，不需要管理员权限。
+脚本下载 [TLC 1.8.0](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0)，每次启动前校验固定的 SHA-256。离线使用时可把同版本的 `tla2tools.jar` 放入 `backend/target/tla/`。校验值在 `xtask/src/tla.rs` 中。运行时只写构建缓存和测试临时文件，不需要管理员权限。
 
 ## 检查范围
 
@@ -37,7 +37,7 @@ mise run verify
 - 排队后手动刷新已完成，旧任务仍重新下载。现在派发前比较订阅刷新时间，取数前和提交时检查版本。
 - 全局单选时，继承模式的文件夹曾一次开启两个子项。现在父子联动和兄弟互斥使用相同的有效模式。
 
-`Selection.tla` 通过 TLC 输出每个状态的四种点击结果。脚本生成 `backend/target/tla/selection.jsonl`，每行依次为全局模式、文件夹模式、点击前状态、点击下标、点击后状态。状态顺序为文件夹、同级源、子项一、子项二。`mise run verify` 将 54 个可达状态的 216 个转换逐个送入真实 Rust 函数。单独运行 `cargo test` 时跳过这项依赖 TLC 的重放。其他模型通过对应实现的单元测试和回归用例关联。
+`Selection.tla` 通过 TLC 输出每个状态的四种点击结果。脚本生成 `backend/target/tla/selection.jsonl`，每行依次为全局模式、文件夹模式、点击前状态、点击下标、点击后状态。状态顺序为文件夹、同级源、子项一、子项二。`mise run verify` 将 54 个可达状态的 216 个转换逐个送入真实 Rust 函数。单独运行 `mise run test` 时跳过这项依赖 TLC 的重放。其他模型通过对应实现的单元测试和回归用例关联。
 
 ## 边界与假设
 

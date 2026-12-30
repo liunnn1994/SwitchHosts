@@ -1,0 +1,132 @@
+use crate::{Result, bundle, cargo, run};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::{self, Command},
+    time::SystemTime,
+};
+
+fn notices(dir: &Path) -> Result {
+    fs::create_dir_all(dir)?;
+    for file in [
+        "LICENSE",
+        "backend/LICENSE-SwitchHosts",
+        "frontend/icons/THIRD-PARTY-NOTICES.txt",
+    ] {
+        fs::copy(file, dir.join(Path::new(file).file_name().unwrap()))?;
+    }
+    fs::copy("frontend/icons/LICENSE", dir.join("LICENSE-Kubai"))?;
+    Ok(())
+}
+
+fn windows_resource(stage: &Path, build: &mut Command) -> Result {
+    let kits = PathBuf::from(env::var_os("ProgramFiles(x86)").ok_or("Missing Windows SDK")?)
+        .join("Windows Kits/10/bin");
+    let rc = fs::read_dir(kits)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path().join("x64/rc.exe"))
+        .filter(|path| path.is_file())
+        .max()
+        .ok_or("Missing Windows SDK rc.exe")?;
+    fs::write(stage.join("icon.rc"), "1 ICON \"portable/nsh/icon.ico\"\n")?;
+    run(Command::new(rc)
+        .current_dir(stage)
+        .args(["/nologo", "/foicon.res", "icon.rc"]))?;
+    build
+        .env("SWH_PACKAGE", stage.join("portable"))
+        .args(["--", "-C"])
+        .arg(format!("link-arg={}", stage.join("icon.res").display()));
+    Ok(())
+}
+
+fn installer(dir: &Path) -> Result {
+    let nsis = env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("makensis.exe"))
+        .chain(env::var_os("ProgramFiles(x86)").map(|p| PathBuf::from(p).join("NSIS/makensis.exe")))
+        .chain(
+            env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("tauri/NSIS/makensis.exe")),
+        )
+        .find(|path| path.is_file())
+        .ok_or("Install NSIS 3 or add makensis.exe to PATH")?;
+    let config: serde_json::Value = serde_json::from_slice(&fs::read("frontend/nsh.json")?)?;
+    let version = config["version"].as_str().ok_or("Missing NSH version")?;
+    run(Command::new(nsis)
+        .arg("/V2")
+        .arg(format!("/DVERSION={version}"))
+        .arg(format!("/DAPPICON={}", dir.join("nsh/icon.ico").display()))
+        .arg("scripts/windows.nsi"))?;
+    println!("Portable dist/SwitchHosts.exe / Installer dist/SwitchHosts-Setup.exe");
+    Ok(())
+}
+
+pub fn package() -> Result {
+    let os = env::consts::OS;
+    if !matches!(os, "windows" | "linux" | "macos") {
+        return Err(format!("Unsupported platform: {os}").into());
+    }
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_nanos();
+    let root = env::current_dir()?;
+    let target = root.join("backend/target");
+    fs::create_dir_all(&target)?;
+    fs::create_dir_all("dist")?;
+    let stage = target.join(format!("package-{}-{stamp}", process::id()));
+    fs::create_dir(&stage)?;
+    let dir = stage.join("portable");
+    let client = stage.join("client");
+    bundle(os, &client)?;
+    let mut build = cargo("rustc");
+    build
+        .args(["--release", "--features", "desktop"])
+        .env("CARGO_TARGET_DIR", &target);
+    let app = dir.join("SwitchHosts.app");
+    let (assets, binary) = match os {
+        "windows" => {
+            fs::create_dir(&dir)?;
+            fs::rename(client.join("SwitchHosts/nsh"), dir.join("nsh"))?;
+            windows_resource(&stage, &mut build)?;
+            (dir.clone(), root.join("dist/SwitchHosts.exe"))
+        }
+        "macos" => {
+            fs::create_dir(&dir)?;
+            fs::rename(client.join("SwitchHosts.app"), &app)?;
+            (
+                app.join("Contents/Resources"),
+                app.join("Contents/MacOS/SwitchHosts"),
+            )
+        }
+        _ => {
+            fs::rename(client.join("SwitchHosts"), &dir)?;
+            (dir.clone(), dir.join("SwitchHosts"))
+        }
+    };
+    bundle("web", &assets.join("web"))?;
+    if os == "windows" {
+        notices(&assets.join("web/SwitchHosts/licenses"))?;
+    }
+    run(&mut build)?;
+    fs::copy(
+        target.join(format!(
+            "release/switchhosts-service{}",
+            env::consts::EXE_SUFFIX
+        )),
+        binary,
+    )?;
+    if os == "windows" {
+        return installer(&dir);
+    }
+    if os == "macos" {
+        run(Command::new("codesign")
+            .args(["--force", "--deep", "--sign", "-"])
+            .arg(app))?;
+    }
+    notices(&dir)?;
+    let archive = format!("dist/SwitchHosts-{os}-portable.tar.gz");
+    run(Command::new("tar")
+        .args(["-czf", &archive, "-C"])
+        .arg(&dir)
+        .arg("."))?;
+    println!("Portable {} / Archive {archive}", dir.display());
+    Ok(())
+}
