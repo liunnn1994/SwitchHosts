@@ -2,7 +2,7 @@ use crate::{Result, run};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::{self, Command},
 };
 
@@ -22,7 +22,7 @@ fn transition(line: &str) -> Option<&str> {
     (data.starts_with('[') && data.ends_with(']')).then_some(data)
 }
 
-pub fn check(mut models: Vec<String>) -> Result {
+fn resolve_models(mut models: Vec<String>) -> Result<Vec<String>> {
     if models.is_empty() {
         for entry in fs::read_dir("tla")? {
             let path = entry?.path();
@@ -44,8 +44,11 @@ pub fn check(mut models: Vec<String>) -> Result {
             return Err(format!("Missing model or configuration for {name}").into());
         }
     }
-    let cache = std::env::current_dir()?.join("backend/target/tla");
-    fs::create_dir_all(&cache)?;
+    Ok(models)
+}
+
+fn ensure_tlc(cache: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(cache)?;
     let jar = cache.join("tla2tools.jar");
     let pid = process::id();
     if !valid(&jar)? {
@@ -62,33 +65,45 @@ pub fn check(mut models: Vec<String>) -> Result {
         }
         fs::rename(tmp, &jar)?;
     }
+    Ok(jar)
+}
+
+fn check_model(name: &str, cache: &Path, jar: &Path) -> Result {
+    let pid = process::id();
+    println!("=== {name} ===");
+    let mut cmd = Command::new("java");
+    cmd.current_dir("tla")
+        .args(["-Xmx1g", "-XX:+UseParallelGC", "-cp"])
+        .arg(jar)
+        .args(["tlc2.TLC", "-workers", "1", "-noGenerateSpecTE", "-metadir"])
+        .arg(cache.join(format!("{name}-{pid}")))
+        .args(["-config", &format!("{name}.cfg"), &format!("{name}.tla")]);
+    if name != "Selection" {
+        return run(&mut cmd);
+    }
+    let output = cmd.stderr(process::Stdio::inherit()).output()?;
+    let mut trace = String::new();
+    for line in String::from_utf8(output.stdout)?.lines() {
+        if let Some(data) = transition(line) {
+            trace.push_str(data);
+            trace.push('\n');
+        } else {
+            println!("{line}");
+        }
+    }
+    if !output.status.success() || trace.is_empty() {
+        return Err("TLC failed or produced no selection transitions".into());
+    }
+    fs::write(cache.join("selection.jsonl"), trace)?;
+    Ok(())
+}
+
+pub fn check(models: Vec<String>) -> Result {
+    let models = resolve_models(models)?;
+    let cache = std::env::current_dir()?.join("backend/target/tla");
+    let jar = ensure_tlc(&cache)?;
     for name in models {
-        println!("=== {name} ===");
-        let mut cmd = Command::new("java");
-        cmd.current_dir("tla")
-            .args(["-Xmx1g", "-XX:+UseParallelGC", "-cp"])
-            .arg(&jar)
-            .args(["tlc2.TLC", "-workers", "1", "-noGenerateSpecTE", "-metadir"])
-            .arg(cache.join(format!("{name}-{pid}")))
-            .args(["-config", &format!("{name}.cfg"), &format!("{name}.tla")]);
-        if name != "Selection" {
-            run(&mut cmd)?;
-            continue;
-        }
-        let output = cmd.stderr(process::Stdio::inherit()).output()?;
-        let mut trace = String::new();
-        for line in String::from_utf8(output.stdout)?.lines() {
-            if let Some(data) = transition(line) {
-                trace.push_str(data);
-                trace.push('\n');
-            } else {
-                println!("{line}");
-            }
-        }
-        if !output.status.success() || trace.is_empty() {
-            return Err("TLC failed or produced no selection transitions".into());
-        }
-        fs::write(cache.join("selection.jsonl"), trace)?;
+        check_model(&name, &cache, &jar)?;
     }
     Ok(())
 }

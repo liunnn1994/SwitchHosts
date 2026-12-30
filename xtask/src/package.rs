@@ -80,52 +80,55 @@ pub fn package() -> Result {
     build
         .args(["--release", "--features", "desktop"])
         .env("CARGO_TARGET_DIR", &target);
-    let app = dir.join("SwitchHosts.app");
-    let (assets, binary) = match os {
+    let compile = |build: &mut Command, binary: PathBuf| -> Result {
+        run(build)?;
+        fs::copy(
+            target.join(format!(
+                "release/switchhosts-service{}",
+                env::consts::EXE_SUFFIX
+            )),
+            binary,
+        )?;
+        Ok(())
+    };
+    match os {
         "windows" => {
             fs::create_dir(&dir)?;
             fs::rename(client.join("SwitchHosts/nsh"), dir.join("nsh"))?;
             windows_resource(&stage, &mut build)?;
-            (dir.clone(), root.join("dist/SwitchHosts.exe"))
+            bundle("web", &dir.join("web"))?;
+            notices(&dir.join("web/SwitchHosts/licenses"))?;
+            compile(&mut build, root.join("dist/SwitchHosts.exe"))?;
+            installer(&dir)
         }
         "macos" => {
+            let app = dir.join("SwitchHosts.app");
             fs::create_dir(&dir)?;
             fs::rename(client.join("SwitchHosts.app"), &app)?;
-            (
-                app.join("Contents/Resources"),
-                app.join("Contents/MacOS/SwitchHosts"),
-            )
+            bundle("web", &app.join("Contents/Resources/web"))?;
+            compile(&mut build, app.join("Contents/MacOS/SwitchHosts"))?;
+            run(Command::new("codesign")
+                .args(["--force", "--deep", "--sign", "-"])
+                .arg(app))?;
+            archive(&dir, os)
         }
-        _ => {
+        "linux" => {
             fs::rename(client.join("SwitchHosts"), &dir)?;
-            (dir.clone(), dir.join("SwitchHosts"))
+            bundle("web", &dir.join("web"))?;
+            compile(&mut build, dir.join("SwitchHosts"))?;
+            archive(&dir, os)
         }
-    };
-    bundle("web", &assets.join("web"))?;
-    if os == "windows" {
-        notices(&assets.join("web/SwitchHosts/licenses"))?;
+        _ => unreachable!(),
     }
-    run(&mut build)?;
-    fs::copy(
-        target.join(format!(
-            "release/switchhosts-service{}",
-            env::consts::EXE_SUFFIX
-        )),
-        binary,
-    )?;
-    if os == "windows" {
-        return installer(&dir);
-    }
-    if os == "macos" {
-        run(Command::new("codesign")
-            .args(["--force", "--deep", "--sign", "-"])
-            .arg(app))?;
-    }
-    notices(&dir)?;
+}
+
+fn archive(dir: &Path, os: &str) -> Result {
+    fs::copy("README.md", dir.join("README.md"))?;
+    notices(dir)?;
     let archive = format!("dist/SwitchHosts-{os}-portable.tar.gz");
     run(Command::new("tar")
         .args(["-czf", &archive, "-C"])
-        .arg(&dir)
+        .arg(dir)
         .arg("."))?;
     println!("Portable {} / Archive {archive}", dir.display());
     Ok(())
