@@ -24,6 +24,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       RUST_MIN_STACK: 268435456
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
       MISE_DISABLE_TOOLS: ${{ matrix.target != 'windows-x86_64' && 'java' || '' }}
     steps:
       - uses: actions/checkout@v7
@@ -48,6 +50,13 @@ jobs:
           'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> $env:GITHUB_ENV
           choco install nsis -y --no-progress
       - uses: jdx/mise-action@v5
+      - uses: actions/cache@v6
+        with:
+          key: cargo-${{ matrix.target }}-${{ hashFiles('mise.toml', 'backend/Cargo.lock', 'backend/Cargo.toml') }}
+          restore-keys: cargo-${{ matrix.target }}-
+          path: |
+            backend/target/*/build
+            !backend/target/*/build/switchhosts-service
       - uses: native-shell/setup-nsh@v1
         with:
           version: v0.11.1
@@ -67,7 +76,13 @@ jobs:
         run: mise run verify
       - if: matrix.target != 'windows-x86_64'
         run: "mise run check ::: test"
-      - run: mise run package
+      - name: Package with the prebuilt NSH runtime
+        shell: bash
+        run: |
+          # xtask replaces the NSH runner with our own Rust executable.
+          runtime=$(cd "$(dirname "$(command -v nsh)")/../runtime" && pwd)
+          if [[ "$RUNNER_OS" == Windows ]]; then runtime=$(cygpath -m "$runtime"); fi
+          NSH_RUNTIME="$runtime" mise run package
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.app.outputs.name }}
