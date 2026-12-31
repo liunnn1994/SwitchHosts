@@ -6,7 +6,7 @@ use std::{
     process::{self, Command},
 };
 
-const SHA: &str = "660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8";
+const SHA: &str = "649f217632db06cd5ae2f6e4fc82a0ea0872e6471f7b6b59fe19a3e02db5abdf";
 
 fn valid(path: &Path) -> Result<bool> {
     Ok(path.try_exists()?
