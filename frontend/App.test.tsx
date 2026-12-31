@@ -2928,22 +2928,31 @@ test("global replace changes only the chosen occurrence in a profile", async () 
 });
 
 test("undo in flight is rebased onto the acknowledged draft and remains clickable", async () => {
-  const { app, requests } = await loggedIn(false, false, { delay: 450 });
+  const gate = responseGate();
+  const { app, requests } = await loggedIn(false, false, {
+    hold: (action) => (action === "save" ? gate.waiting : undefined),
+  });
   await app.press("text:Dev");
   await app.waitFor("text:::1 dev.test");
   await app.press("text:::1 dev.test");
   await app.keyboard.press("mod+/");
   await app.waitFor("label:Pending");
-  await app.press("label:History");
-  await app.waitUntil(() => requests.length === 2);
-  expect(JSON.parse(app.storage()[draftStorageKey("one", "1")]).pending).toBe("# ::1 dev.test");
-  await app.press("text:# ::1 dev.test");
-  await app.keyboard.press("mod+z");
   const draft = draftStorageKey("one", "1");
+  try {
+    await app.press("label:History");
+    await app.waitUntil(() => requests.length === 2);
+    expect(JSON.parse(app.storage()[draft]).pending).toBe("# ::1 dev.test");
+    await app.press("text:# ::1 dev.test");
+    await app.keyboard.press("mod+z");
+    await app.waitUntil(() => JSON.parse(app.storage()[draft]).text === "::1 dev.test");
+  } finally {
+    gate.release();
+  }
   await app.waitUntil(
     () => !!app.storage()[draft] && JSON.parse(app.storage()[draft]).base === "# ::1 dev.test",
   );
   expect(JSON.parse(app.storage()[draft]).text).toBe("::1 dev.test");
+  await app.waitUntil(() => app.accessibility("label:Pending")?.disabled === false);
   await app.press("label:Pending");
   await app.waitUntil(() => requests.length === 3);
   expect(requests[2]).toMatchObject({
