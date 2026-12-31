@@ -20,7 +20,9 @@ export type Item = {
   ignore_certificate_errors?: boolean;
   auto?: boolean;
   last_attempt?: string;
+  last_attempt_ms?: number;
   last_refresh?: string;
+  last_refresh_ms?: number;
   domain_refresh_status?: string;
   domain_results?: {
     domain: string;

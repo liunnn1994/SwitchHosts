@@ -12,6 +12,7 @@ export function Glyph(p: {
   icon: keyof typeof icons;
   active?: boolean;
   danger?: boolean;
+  inverse?: boolean;
   small?: boolean;
 }) {
   return (
@@ -19,8 +20,9 @@ export function Glyph(p: {
       src={icons[p.icon]}
       class={p.small ? "size-4" : "size-5"}
       style={{
-        tintColor:
-          p.danger || p.icon === "warning"
+        tintColor: p.inverse
+          ? "#ffffff"
+          : p.danger || p.icon === "warning"
             ? colorScheme() === "dark"
               ? "#ff9bad"
               : "#b22540"
@@ -35,21 +37,30 @@ export function Glyph(p: {
     />
   );
 }
-export function Tool(p: Button & { small?: boolean }) {
+export function Tool(p: Button & { small?: boolean; rail?: boolean; disabled?: boolean }) {
   return (
     <View
       role="button"
       focusable
+      disabled={p.disabled}
       accessibilityLabel={p.label}
+      accessibilityState={{ pressed: p.selected }}
       tooltip={
-        <Tooltip>
-          <Text class="text-xs text-foreground">{p.label}</Text>
+        <Tooltip
+          placement={p.rail ? "right" : "top"}
+          offset={8}
+          margin={8}
+          delay={300}
+          class="rounded-md bg-slate-900 dark:bg-slate-100 px-3 py-2 shadow-md"
+          style={{ maxWidth: 260 }}
+        >
+          <Text class="text-sm text-white dark:text-slate-900">{p.label}</Text>
         </Tooltip>
       }
       onPress={() => p.run()}
       class={
         (p.small ? "size-6 " : "size-8 ") +
-        "items-center justify-center rounded-md " +
+        "items-center justify-center rounded-md disabled:opacity-50 focus-visible:bg-blue-500/20 " +
         (p.selected
           ? p.icon === "warning"
             ? "bg-rose-500/15"

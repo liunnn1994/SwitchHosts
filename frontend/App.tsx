@@ -1,5 +1,8 @@
 import { t, setLocale } from "nsh/i18n";
 import {
+  type InputRef,
+  locale,
+  localeSettings,
   keymap,
   lifecycle,
   PanResponder,
@@ -40,7 +43,10 @@ import {
   Editor,
   Input,
   Switch,
+  Select,
+  Checkbox,
   type EditorRef,
+  type ContextMenuProps,
 } from "nsh/base";
 import { checkForUpdate, downloadUpdate, installAndRestart } from "nsh/updater";
 import {
@@ -116,6 +122,9 @@ const symbols: Record<Kind, Icon> = {
 const popup = "min-w-44 bg-background border border-border rounded-lg shadow-lg p-1";
 const field = "rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground";
 const row = "flex-row items-center gap-2";
+const wrap = "flex-row flex-wrap items-center gap-2";
+const section = "gap-3 rounded-xl border border-border p-4";
+const heading = "text-base font-semibold text-foreground";
 const treeIndent = (depth: number) => Math.min(64, depth * 16);
 const muted = "text-xs text-muted-foreground";
 function Action(p: {
@@ -124,6 +133,8 @@ function Action(p: {
   run: () => void;
   disabled?: boolean;
   primary?: boolean;
+  compact?: boolean;
+  menu?: boolean;
   selected?: boolean;
 }) {
   return (
@@ -131,35 +142,81 @@ function Action(p: {
       role="button"
       focusable
       accessibilityLabel={p.label}
+      accessibilityState={{ pressed: p.selected }}
       disabled={p.disabled}
       onPress={() => {
         if (!p.disabled) p.run();
       }}
       class={
-        p.primary
-          ? "flex-row items-center justify-center gap-2 bg-blue-600 hover:bg-blue-700 rounded-md px-4 py-2"
+        "max-w-full flex-row items-center gap-2 rounded-md border disabled:opacity-50 focus-visible:border-blue-500 " +
+        (p.menu ? "" : "justify-center ") +
+        (p.compact ? "px-2 py-1 " : "px-3 py-2 ") +
+        (p.primary
+          ? "border-blue-600 bg-blue-600 hover:bg-blue-700 active:bg-blue-800"
           : p.selected
-            ? "flex-row items-center gap-2 rounded-md bg-blue-500/15 px-3 py-2"
-            : "flex-row items-center gap-2 rounded-lg hover:bg-muted active:bg-blue-500/15 px-3 py-2"
+            ? "border-blue-500/40 bg-blue-500/15 hover:bg-blue-500/20 active:bg-blue-500/25"
+            : p.menu
+              ? "border-transparent hover:bg-muted active:bg-blue-500/10"
+              : "border-border bg-background hover:bg-muted active:bg-blue-500/10")
       }
     >
       <If when={p.icon}>
-        <Glyph icon={p.icon!} active={p.selected} small />
+        <Glyph
+          icon={p.icon!}
+          inverse={p.primary}
+          danger={p.icon === "trash"}
+          active={p.selected}
+          small
+        />
       </If>
-      <Text class={p.primary ? "text-sm font-medium text-white" : "text-sm text-foreground"}>
+      <Text
+        class={
+          (p.compact ? "text-xs " : "text-sm ") +
+          "shrink " +
+          (p.primary
+            ? "font-medium text-white"
+            : p.icon === "trash"
+              ? "text-rose-700 dark:text-rose-400"
+              : p.selected
+                ? "font-medium text-blue-700 dark:text-blue-300"
+                : "text-foreground")
+        }
+      >
         {p.label}
       </Text>
     </View>
   );
 }
 function Toggle(p: {
+  checkbox?: boolean;
+  partial?: boolean;
   label: string;
   value: boolean;
   change: (on: boolean) => void;
   disabled?: boolean;
 }) {
+  if (p.checkbox)
+    return (
+      <Checkbox
+        accessibilityLabel={p.label}
+        checked={p.value}
+        indeterminate={p.partial}
+        disabled={p.disabled}
+        hitSlop={4}
+        indicatorClass="size-4 rounded border border-slate-400 checked:border-blue-600 checked:bg-blue-600 indeterminate:bg-blue-600 items-center justify-center"
+        indicator={
+          p.partial ? (
+            <View class="w-2 h-0.5 bg-white" />
+          ) : p.value ? (
+            <Text class="text-xs font-bold text-white">✓</Text>
+          ) : null
+        }
+        onChange={(e) => p.change(e.checked)}
+      />
+    );
   return (
     <Switch
+      class="disabled:opacity-50"
       accessibilityLabel={p.label}
       checked={p.value}
       disabled={p.disabled}
@@ -262,10 +319,12 @@ function App() {
   function directory(action: "legacy" | "copy" | "open") {
     guard(async () => {
       const revision = backupRevision;
+      const visit = navigationVersion;
       const path = await FileDialog.openFolder();
       if (!path) return;
       if (action === "legacy") {
-        const data = await request("", { action: "legacyBackup", path });
+        if (visit !== navigationVersion) return;
+        const data = await request("", { action: "legacyBackup", path }, visit);
         if (acceptBackup(revision, JSON.stringify(data), path)) await loadPreview();
         return;
       }
@@ -301,8 +360,7 @@ function App() {
       });
     confirm.set(notice + (copy ? t("copy_data") : t("open_data")) + " · " + path + "?");
   }
-  const showLanguages = signal(false),
-    loginPassword = signal("");
+  const loginPassword = signal("");
   const {
     webScope,
     webPort,
@@ -452,6 +510,7 @@ function App() {
     else if (key === "hidden" && on) mainWindow?.hide();
     else if (key === "autoUpdate" && on) checkUpdate().catch(() => {});
   }
+  const pendingSearch = signal<number>();
   const globalQuery = signal(""),
     globalRegex = signal(false),
     caseSensitive = signal(true),
@@ -500,14 +559,19 @@ function App() {
       if (version === sessionVersion && scope === state().draftScope) fail(e);
     };
   }
-  async function request(token: string, params: { action: string; [key: string]: unknown }) {
+  async function request(
+    token: string,
+    params: { action: string; [key: string]: unknown },
+    visit?: number,
+  ) {
     if (!workspace.canRequest(params.action)) throw Error(t("migration_failed"));
     const version = sessionVersion;
     if (browser && !token) throw cancelled;
     try {
       return await serviceRequest(token, params);
     } finally {
-      if (version !== sessionVersion) throw cancelled;
+      if (version !== sessionVersion || (visit !== undefined && visit !== navigationVersion))
+        throw cancelled;
     }
   }
   const { ready: historyScope, queries: findHistory, replacements: replaceHistory } = workspace;
@@ -517,30 +581,77 @@ function App() {
       globalReplace.set("");
     }
   });
-  function LanguageOptions() {
+  const language = signal("");
+  const openMenus = new Set<symbol>();
+  function trackMenu() {
+    const id = Symbol();
+    cleanup(() => {
+      openMenus.delete(id);
+    });
+    return ({ open }: { open: boolean }) => {
+      if (open) openMenus.add(id);
+      else openMenus.delete(id);
+    };
+  }
+  function ProfileMenu(p: Pick<ContextMenuProps, "trigger" | "children" | "class">) {
+    const onOpenChange = trackMenu();
     return (
-      <View class="flex-row flex-wrap">
-        <Each of={Object.entries(languages)}>
-          {(entry) => (
-            <Action
-              label={entry()[1]}
-              run={() => {
-                changeLanguage(entry()[0]);
-                showLanguages.set(false);
-              }}
-            />
-          )}
-        </Each>
-      </View>
+      <ContextMenu
+        class={p.class}
+        trigger={p.trigger}
+        popupClass={popup}
+        onOpenChange={onOpenChange}
+      >
+        {p.children}
+      </ContextMenu>
+    );
+  }
+  function LanguageOptions() {
+    const onOpenChange = trackMenu();
+    const current = computed(() => {
+      for (const tag of [language(), ...localeSettings().languages, locale()]) {
+        const parts = tag.split("-");
+        while (parts.length) {
+          const code = parts.join("-");
+          if (Object.hasOwn(languages, code)) return code as keyof typeof languages;
+          parts.pop();
+        }
+      }
+      return "en";
+    });
+    return (
+      <Select
+        onOpenChange={onOpenChange}
+        accessibilityLabel={t("language")}
+        items={Object.entries(languages).map(([value, title]) => ({ value, title }))}
+        value={current()}
+        onChange={(e) => {
+          if (e.value) changeLanguage(e.value);
+        }}
+        popupClass="bg-background rounded-lg border border-border shadow-lg p-1"
+        listStyle={{ maxHeight: 280 }}
+        itemClass="text-sm text-foreground px-3 py-2 rounded-md hover:bg-muted selected:bg-blue-500/15"
+        trigger={
+          <View class="flex-row items-center gap-2 border border-border rounded-md px-3 py-2 hover:bg-muted">
+            <Glyph icon="globe" small />
+            <Text class="text-sm text-foreground">{languages[current()]}</Text>
+            <Glyph icon="down" small />
+          </View>
+        }
+      />
     );
   }
   function changeLanguage(v: string) {
+    language.set(v);
     setLocale(v);
     savePreference("language", v);
   }
   Storage.getItem("language")
     .then((v) => {
-      if (v) setLocale(v);
+      if (v) {
+        language.set(v);
+        setLocale(v);
+      }
     })
     .catch(localFailure());
   const theme = signal<"system" | "light" | "dark">("system");
@@ -581,6 +692,18 @@ function App() {
       return typeof target === "string" ? undefined : target.view;
     }),
     page = signal("editor");
+  const settingsActive = () => page() === "settings" || page() === "import";
+  const openingSearch = () => pendingSearch() !== undefined;
+  const globalSearchVisible = () => openingSearch() || page() === "find";
+  const panelPage = () => openingSearch() || (page() !== "editor" && page() !== "form");
+  const detailsVisible = computed(
+    () => details() && page() === "editor" && !openingSearch() && (!narrow() || !sidebar()),
+  );
+  const railHeight = signal(0);
+  const listVisible = computed(() => (narrow() ? sidebar() : !collapsed()));
+  const contentVisible = computed(() => !narrow() || (!sidebar() && !detailsVisible()));
+  const editorVisible = () => page() === "editor" && !openingSearch() && contentVisible();
+  const previewVisible = computed(() => editorVisible() && specialView() === "preview");
   const visible = computed(() =>
     filter()
       ? rows().filter((n) =>
@@ -683,6 +806,13 @@ function App() {
     });
   }
   const trashView = signal(false);
+  let navigationVersion = 0;
+  function toggleSidebar() {
+    if (!narrow()) return collapsed.update((v) => !v);
+    cancelPendingSearch();
+    navigationVersion++;
+    sidebar.update((v) => !v);
+  }
   const trashed = computed(() => state().trash.find((n) => n.id === key()));
   const selected = computed(() => rows().find((n) => n.id === key()));
   function isolatedPaths(list: Row[]) {
@@ -809,6 +939,14 @@ function App() {
       );
   });
   let editor: EditorRef | undefined;
+  let focusedEditor: EditorRef | undefined;
+  const canComment = () =>
+    !!editor &&
+    editor === focusedEditor &&
+    editorVisible() &&
+    editable() &&
+    !overlayOpen() &&
+    connected();
   const content = computed(() => {
     if (specialView() === "system") return state().system;
     if (specialView() === "preview") return state().preview;
@@ -869,8 +1007,10 @@ function App() {
       messages.dismiss();
       messages.working.set(true);
     }, 400);
+    let resumeSearch = false;
     try {
       await fn();
+      resumeSearch = pendingSearch() === navigationVersion && page() === "editor";
     } catch (e) {
       if (version !== sessionVersion || e === cancelled) return;
       deferredBlur = "";
@@ -882,7 +1022,13 @@ function App() {
     } finally {
       if (version === sessionVersion) {
         releaseBusy();
-        if (deferredBlur && deferredBlur === draftKey()) scheduleSave();
+        if (resumeSearch && draft()) run("save");
+        // A failed save or an overwrite prompt leaves the search on the last saved data.
+        if (openingSearch() && !busy()) {
+          cancelBlurSave();
+          if (pendingSearch() === navigationVersion && page() === "editor") page.set("find");
+          pendingSearch.set(undefined);
+        } else if (deferredBlur && deferredBlur === draftKey()) scheduleSave();
         else deferredBlur = "";
       }
     }
@@ -985,6 +1131,95 @@ function App() {
     blurTimer = undefined;
     deferredBlur = "";
   }
+  const folderSelected = () => selected()?.type === "folder";
+  const findVisible = () => editorVisible() && !folderSelected() && searching();
+  let findInput: InputRef | undefined,
+    filterInput: InputRef | undefined,
+    globalInput: InputRef | undefined;
+  type SearchOrigin = "editor" | "filter" | "find";
+  let localOrigin: SearchOrigin = "editor";
+  let globalOrigin: SearchOrigin | undefined;
+  let focusFilter = false,
+    focusFind = false,
+    focusGlobal = false,
+    focusEditor = false;
+
+  // A toolbar click blurs the input before the button's press handler runs.
+  const fromFilter = () => activeArea === "filter" && filtering() && listVisible() && !trashView();
+
+  function restoreFilter() {
+    if (!filtering() || trashView()) return;
+    activeArea = "filter";
+    if (listVisible()) filterInput?.focus();
+    else {
+      focusFilter = true;
+      if (narrow()) sidebar.set(true);
+      else collapsed.set(false);
+    }
+  }
+  function cancelPendingSearch() {
+    if (!openingSearch()) return;
+    pendingSearch.set(undefined);
+    navigationVersion++;
+  }
+  function closeGlobalSearch() {
+    const origin = globalOrigin;
+    globalOrigin = undefined;
+    const pending = openingSearch();
+    focusFind = origin === "find" && searching();
+    focusEditor = !pending && origin === "editor";
+    if (pending) cancelPendingSearch();
+    else panel("editor");
+    if (origin === "filter") return restoreFilter();
+    if (!pending || origin !== "editor" || !editorVisible()) return;
+    editor?.focus();
+    const visit = navigationVersion;
+    // The web editor can only take focus once its hidden style has been removed.
+    requestAnimationFrame(() => {
+      if (
+        visit === navigationVersion &&
+        editorVisible() &&
+        !findVisible() &&
+        !overlayOpen() &&
+        activeArea === "content" &&
+        !focusedEditor
+      )
+        editor?.focus();
+    });
+  }
+  function beginGlobalSearch() {
+    if (openingSearch() && contentVisible()) {
+      globalInput?.focus();
+      return;
+    }
+    activeArea = "content";
+    focusGlobal = true;
+    sidebar.set(false);
+    pendingSearch.set(++navigationVersion);
+  }
+  function setEditorFind(show = !findVisible()) {
+    if (folderSelected()) return;
+    if (!show) {
+      searching.set(false);
+      if (localOrigin === "filter") restoreFilter();
+      else if (editorVisible()) editor?.focus();
+      return;
+    }
+    navigationVersion++;
+    if (fromFilter()) localOrigin = "filter";
+    else if (openingSearch() && globalOrigin === "filter") localOrigin = "filter";
+    else if (!searching() || focusedEditor) localOrigin = "editor";
+    focusFind = !findVisible();
+    pendingSearch.set(undefined);
+    if (narrow()) {
+      sidebar.set(false);
+      details.set(false);
+    }
+    activeArea = "content";
+    searching.set(true);
+    if (!focusFind) findInput?.focus();
+  }
+  const hasMatches = () => !!query() && Number(matches()) > 0;
   const mainWindow = isAvailable ? currentWindow() : null;
   const renderWorkspace = computed(() => {
     if (!connected()) return false;
@@ -1048,7 +1283,7 @@ function App() {
       blurTimer = undefined;
       if (!valid() || draft() !== current) return;
       if (busy()) deferredBlur = draftKey();
-      else run("save", {}, undefined, valid);
+      else run("save", {}, undefined, { valid });
     }, 100);
   }
   function edit(text: string) {
@@ -1065,13 +1300,12 @@ function App() {
   }
   function resetViewer() {
     cancelBlurSave();
+    pendingSearch.set(undefined);
     loadedDraft.set("");
     editorTarget.set(systemView);
     historySelection.set([]);
     trashView.set(false);
-    checked.set([]);
-    batch.set(false);
-    anchor.set("");
+    resetSelection();
     searching.set(false);
     query.set("");
     replacement.set("");
@@ -1080,17 +1314,28 @@ function App() {
     filtering.set(false);
     filter.set("");
   }
+  function resetSelection(selecting = false) {
+    checked.set([]);
+    if (selecting) activeArea = "list";
+    batch.set(selecting);
+    anchor.set("");
+  }
   async function open(target: EditorTarget) {
-    const id = typeof target === "string" ? target : "";
+    resetSelection();
     if (page() === "find") remember();
     sidebar.set(false);
     if (narrow()) details.set(false);
-    if (rows().some((n) => n.id === id)) trashView.set(false);
+    page.set("editor");
+    await setTarget(target);
+  }
+  async function setTarget(target: EditorTarget) {
+    if (typeof target === "string") trashView.set(state().trash.some((n) => n.id === target));
+    else if (target.view === "preview") trashView.set(false);
     loadedDraft.set("");
     editorTarget.set(target);
-    page.set("editor");
     editorCase.set(false);
     searching.set(false);
+    matches.set("");
     confirm.set("");
     if (selected()?.type === "local") await loadDraft();
   }
@@ -1296,6 +1541,12 @@ function App() {
       if (state().draftScope === scope) forget(id);
     }
   }
+  function latestSnapshot(reply: Snapshot) {
+    const current = state();
+    return connected() && reply.draftScope === current.draftScope && reply.rev < current.rev
+      ? current
+      : reply;
+  }
   async function sync() {
     const version = sessionVersion;
     if (browser && !connected()) {
@@ -1311,9 +1562,7 @@ function App() {
         throw e;
       }
     }
-    const data = (await request(token().trim(), {
-      action: "state",
-    })) as Snapshot;
+    const data = latestSnapshot(await request(token().trim(), { action: "state" }));
     if (connected() && state().draftScope !== data.draftScope) await protectDrafts();
     if (version !== sessionVersion) throw cancelled;
     loadedDraft.set("");
@@ -1392,9 +1641,8 @@ function App() {
           ...current,
           confirm: !!approved,
         });
-        limitBase = editBase(data);
-        limit.committed(input, String(data.history_limit ?? value));
-        state.set(data);
+        const latest = applyWriteResult(data, "limit");
+        limit.committed(input, String(latest.history_limit ?? value));
         confirm.set("");
         messages.notify(t("saved"), t("save_limit"));
       } catch (error) {
@@ -1421,7 +1669,7 @@ function App() {
     action: string,
     params: Record<string, unknown> = {},
     next?: EditorTarget | (() => void),
-    valid?: () => boolean,
+    options?: { valid?: () => boolean; onStart?: () => void },
   ) {
     if (confirm() || busy()) return;
     const version = sessionVersion;
@@ -1481,13 +1729,15 @@ function App() {
     }
     guard(execute, action === "toggle");
     async function execute() {
+      options?.onStart?.();
+      const visit = navigationVersion;
       if (action === "state") {
         const manual = connected(),
           scope = state().draftScope;
         await sync();
         if (version !== sessionVersion || !manual || !connected() || workspace.failure()) return;
         if (scope === state().draftScope) {
-          if (page() === "settings") loadNetwork(state(), true);
+          if (settingsActive()) loadNetwork(state(), true);
           if (page() === "history") loadLimit(state(), true);
         }
         messages.notify(t("success"), t("sync"));
@@ -1514,7 +1764,8 @@ function App() {
         await protectDrafts(removed);
       } else if (action === "import" && replacing()) await protectDrafts();
       // An explicit confirmation starts a user action, independent of the blur timer.
-      const stillValid = () => version === sessionVersion && (!!message || !valid || valid());
+      const stillValid = () =>
+        version === sessionVersion && (!!message || !options?.valid || options.valid());
       const submitted = applyDrafts ? await captureDrafts(stillValid) : [];
       if (!stillValid()) return;
       let result: Snapshot;
@@ -1536,25 +1787,21 @@ function App() {
         }
         throw e;
       }
-      // Advance only after our own successful change based on the displayed settings.
+      const latest = applyWriteResult(result, action === "network" ? "network" : undefined);
       if (action === "network") {
-        proxy.committed(params.proxy, result.proxy);
-        provider.committed(params.dns, result.dns || "alidns");
-        custom.committed(params.custom, result.custom);
-        startup.committed(params.startup, result.startup);
+        proxy.committed(params.proxy, latest.proxy);
+        provider.committed(params.dns, latest.dns || "alidns");
+        custom.committed(params.custom, latest.custom);
+        startup.committed(params.startup, latest.startup);
       }
-      if (page() === "settings" && isCurrent(networkBase)) networkBase = editBase(result);
-      if (page() === "history" && isCurrent(limitBase)) limitBase = editBase(result);
-      state.set(result);
-      if (action === "purge" || action === "emptyTrash") await cleanDrafts(result);
+      if (action === "purge" || action === "emptyTrash") await cleanDrafts(latest);
       await Promise.all(submitted.map(acknowledge));
       if (version !== sessionVersion) return;
       if (applyDrafts && selected()?.type === "local" && loadedDraft() !== draftKey())
         await loadDraft();
       if (version !== sessionVersion) return;
-      if (action === "deleteMany" || action === "delete" || action === "move") {
-        checked.set([]);
-        batch.set(false);
+      if (["deleteMany", "delete", "move", "import"].includes(action)) {
+        resetSelection();
       }
       confirm.set("");
       if (action === "refresh" && refreshWarning(result, String(target))) return;
@@ -1593,6 +1840,12 @@ function App() {
           : (operations[action] ?? "") + (count ? " · " + count : ""),
       );
       if (applyDrafts && draft()) return;
+      if (visit !== navigationVersion && action !== "replace") {
+        // Keep the new page, but don't leave a removed or restored target behind it.
+        if (key() && !selected() && (!trashed() || !trashView())) await setTarget(systemView);
+        else if (action === "restore" && selected() && target === key()) await setTarget(key());
+        return;
+      }
       if (typeof next === "function") next();
       else if (next) await open(next);
       else if (action === "purge" || action === "emptyTrash" || action === "restore") {
@@ -1602,10 +1855,23 @@ function App() {
       }
     }
   }
+  effect(() => {
+    const rows = visible();
+    const ids = untracked(checked);
+    if (!ids.length) return;
+    const shown = new Set(rows.map((n) => n.id));
+    const remaining = ids.filter((id) => shown.has(id));
+    if (remaining.length !== ids.length) {
+      checked.set(remaining);
+      anchor.set("");
+    }
+  });
   const targets = (id: string) => (checked().includes(id) ? checked() : [id]);
   const canRefreshTargets = (id: string) =>
     targets(id).some((target) => refreshableIds().has(target));
-  const isMarked = (id: string) => (checked().length ? checked().includes(id) : key() === id);
+  const systemMarked = () => specialView() === "system" && !batch() && !checked().length;
+  const isMarked = (id: string) =>
+    batch() || checked().length ? checked().includes(id) : key() === id;
   function selectRow(id: string, m: { shift: boolean; control: boolean; platform: boolean }) {
     const ids = visible().map((n) => n.id);
     const start = ids.indexOf(anchor() || key()),
@@ -1615,7 +1881,7 @@ function App() {
     } else if (m.control || m.platform || batch()) {
       const list = checked().length || batch() ? checked() : ids.filter((i) => i === key());
       checked.set(list.includes(id) ? list.filter((i) => i !== id) : [...list, id]);
-      anchor.set(id);
+      anchor.set(checked().includes(id) ? id : "");
     } else {
       choose(id);
     }
@@ -1633,33 +1899,86 @@ function App() {
         ? "before"
         : "after";
   }
+  function showProfiles() {
+    panel("editor");
+    collapsed.set(false);
+    trashView.set(false);
+    if (trashed()) choose(systemView);
+    if (narrow()) details.set(false);
+    sidebar.set(true);
+  }
   function choose(target: EditorTarget) {
     const id = typeof target === "string" ? target : "";
-    checked.set([]);
-    batch.set(false);
-    anchor.set(id);
     if (draft() && id !== key() && problem()?.id !== id && problem()?.id !== key()) {
       run("save", {}, target);
       return;
     }
     guard(() => open(target));
   }
-  function refreshWarning(snapshot: Snapshot, id: string) {
+  function sameSource(a: Item, b: Item) {
+    return (
+      a.url === b.url &&
+      a.source === b.source &&
+      JSON.stringify(a.domains) === JSON.stringify(b.domains) &&
+      a.custom_ca_pem === b.custom_ca_pem &&
+      a.ca_removed === b.ca_removed &&
+      a.ignore_certificate_errors === b.ignore_certificate_errors
+    );
+  }
+  // Unrelated writes can advance the library revision without replacing this subscription's result.
+  function currentSubscription(item: Item) {
+    const current = rows().find((r) => r.id === item.id);
+    if (
+      current?.type === "remote" &&
+      sameSource(current, item) &&
+      current.last_attempt_ms === item.last_attempt_ms &&
+      current.last_refresh_ms === item.last_refresh_ms &&
+      current.last_attempt === item.last_attempt &&
+      current.last_refresh === item.last_refresh &&
+      current.domain_refresh_status === item.domain_refresh_status &&
+      JSON.stringify(current.domain_results) === JSON.stringify(item.domain_results)
+    )
+      return current;
+  }
+  function refreshWarning(snapshot: Snapshot, id: string, failures?: string[]) {
     const item = flatten(snapshot.root).find((r) => r.id === id);
-    if (item?.domain_refresh_status && item.domain_refresh_status !== "complete") {
-      messages.notify(
-        t("refresh_failed"),
-        item.title +
-          " · " +
-          item.domain_results
-            ?.filter((r) => r.status !== "resolved")
-            .map((r) => r.domain)
-            .join(", "),
-        true,
-      );
-      return true;
+    if (!item?.domain_refresh_status || item.domain_refresh_status === "complete") return false;
+    const current = currentSubscription(item);
+    if (!current) return false;
+    const domains = current.domain_results
+      ?.filter((r) => r.status !== "resolved")
+      .map((r) => r.domain)
+      .join(", ");
+    const detail = current.title + " · " + (domains || t("refresh_failed"));
+    if (failures) failures.push(detail);
+    else messages.notify(t("refresh_failed"), detail, true);
+    return true;
+  }
+  function applyWriteResult(reply: Snapshot, saved?: "network" | "limit") {
+    const result = latestSnapshot(reply);
+    // A refresh can include another client's edits made during the download.
+    const before = state();
+    if (before.draftScope === result.draftScope) {
+      if (
+        saved === "network" ||
+        (settingsActive() &&
+          isCurrent(networkBase) &&
+          before.proxy === result.proxy &&
+          before.dns === result.dns &&
+          before.custom === result.custom &&
+          before.startup === result.startup)
+      )
+        networkBase = editBase(result);
+      if (
+        saved === "limit" ||
+        (page() === "history" &&
+          isCurrent(limitBase) &&
+          before.history_limit === result.history_limit)
+      )
+        limitBase = editBase(result);
     }
-    return false;
+    if (result !== before) state.set(result);
+    return result;
   }
   function refreshAll(ids?: string[]) {
     guard(async () => {
@@ -1679,16 +1998,15 @@ function App() {
           continue;
         }
         try {
-          state.set(
-            await request(token(), {
-              action: "refresh",
-              rev: state().rev,
-              draftScope: state().draftScope,
-              id: n.id,
-            }),
-          );
+          const result = await request(token(), {
+            action: "refresh",
+            rev: state().rev,
+            draftScope: state().draftScope,
+            id: n.id,
+          });
+          applyWriteResult(result);
           refreshed++;
-          if (refreshWarning(state(), n.id)) failed.push(n.title + " · " + t("refresh_failed"));
+          refreshWarning(result, n.id, failed);
         } catch (e) {
           if (e === cancelled) throw e;
           failed.push(n.title + " · " + String(e));
@@ -1760,18 +2078,51 @@ function App() {
     custom.load(data.custom, review);
     startup.load(data.startup, review);
   }
+  const needsSaveBeforeLeaving = () => page() === "editor" && !!draft();
+  const panelBlocked = () => busy() && needsSaveBeforeLeaving();
+  function backToParent() {
+    if (globalSearchVisible()) return closeGlobalSearch();
+    panel(page() === "import" ? "settings" : "editor");
+  }
+  function GlobalSearchInput() {
+    return (
+      <Input
+        class={field}
+        testID="global-search"
+        placeholder={t("search_all_saved_sources")}
+        autoFocus={focusGlobal}
+        ref={(r) => (globalInput = r)}
+        onFocus={() => (focusGlobal = false)}
+        value={globalQuery()}
+        onChange={(e) => globalQuery.set(e.value)}
+      />
+    );
+  }
   function panel(value: string) {
+    if (value === "editor") cancelPendingSearch();
+    if (value === "find" && fromFilter()) globalOrigin = "filter";
+    else if (value === "find" && !globalSearchVisible()) {
+      globalOrigin = findVisible() ? "find" : focusedEditor && editorVisible() ? "editor" : undefined;
+    }
     if (page() === "find" && value !== "find") remember();
-    if (value !== "editor" && page() === "editor" && draft()) {
-      run("save", {}, () => panel(value));
+    if (value !== "editor" && needsSaveBeforeLeaving()) {
+      if (value === "find") {
+        if (busy()) beginGlobalSearch();
+        else run("save", {}, undefined, { onStart: beginGlobalSearch });
+      } else run("save", {}, () => panel(value));
       return;
     }
+    activeArea = "content";
+    if (value === "find") {
+      focusGlobal = page() !== "find" || !contentVisible();
+      if (!focusGlobal) globalInput?.focus();
+    }
+    if (value !== page() || narrow() || (value === "editor" && trashView())) navigationVersion++;
     sidebar.set(value === "trash");
     if (value === "settings") localSettings().catch(fail);
     if (value === page() && (value === "settings" || value === "history")) return;
     if (value === "trash") {
-      checked.set([]);
-      batch.set(false);
+      resetSelection();
       trashView.set(true);
       collapsed.set(false);
       value = "editor";
@@ -1790,7 +2141,7 @@ function App() {
         Application.launchAtLogin()
           .then((v) => login.set(v))
           .catch(fail);
-      loadNetwork(state());
+      if (page() !== "import") loadNetwork(state());
     }
     if (value === "history") {
       historySelection.set([]);
@@ -1802,7 +2153,7 @@ function App() {
   }
   function form(n?: Row, copy = false) {
     if (busy()) return;
-    if (page() === "editor" && draft()) {
+    if (needsSaveBeforeLeaving()) {
       run("save", {}, () => showForm(n, copy));
       return;
     }
@@ -1888,7 +2239,7 @@ function App() {
       const old = new Set(rows().map((n) => n.id));
       const previous = rows().find((n) => n.id === profile.id);
       const data = await request(token(), profile);
-      state.set(data);
+      applyWriteResult(data);
       const id = profile.id || rows().find((n) => !old.has(n.id))?.id || "";
       const version = sessionVersion;
       await open(id || systemView);
@@ -1898,12 +2249,7 @@ function App() {
         current &&
         canRefresh(current) &&
         current.auto !== false &&
-        (!previous?.last_refresh ||
-          previous.url !== current.url ||
-          previous.source !== current.source ||
-          JSON.stringify(previous.domains) !== JSON.stringify(current.domains) ||
-          previous.custom_ca_pem !== current.custom_ca_pem ||
-          previous.ignore_certificate_errors !== current.ignore_certificate_errors)
+        (!previous?.last_refresh || !sameSource(previous, current))
       )
         request(token(), {
           action: "refresh",
@@ -1912,12 +2258,23 @@ function App() {
           draftScope: data.draftScope,
         })
           .then((result) => {
-            if (!connected() || state().draftScope !== data.draftScope) return;
-            if (state() === data) state.set(result);
+            const current = state();
+            if (
+              !connected() ||
+              current.draftScope !== data.draftScope ||
+              result.draftScope !== current.draftScope
+            )
+              return;
+            if (result.rev > current.rev) applyWriteResult(result);
             refreshWarning(result, id);
           })
           .catch((e) => {
-            if (e !== cancelled && connected() && state().draftScope === data.draftScope)
+            if (
+              e !== cancelled &&
+              connected() &&
+              state().draftScope === data.draftScope &&
+              currentSubscription(current)
+            )
               fail(t("refresh_failed") + " · " + String(e));
           });
       messages.notify(
@@ -1974,14 +2331,19 @@ function App() {
     guard(loadPreview);
   }
   async function loadPreview() {
+    const visit = navigationVersion;
     const revision = backupRevision;
     const base = editBase();
     const snapshot = JSON.parse(backup());
     const filename = backupName().split(/[?#]/)[0].split(/[\\/]/).pop();
-    const data = await request(token(), {
-      action: "preview",
-      backup: snapshot,
-    });
+    const data = await request(
+      token(),
+      {
+        action: "preview",
+        backup: snapshot,
+      },
+      visit,
+    );
     if (revision !== backupRevision) throw Error(t("backup_input_changed"));
     if (data.rev !== base.rev || !isCurrent(base)) throw Error(t("sync_and_preview_again_after"));
     newFolder.set(filename?.replace(/\.json$/i, "").trim() || "import");
@@ -2110,17 +2472,54 @@ function App() {
     }
   }, 2500);
   cleanup(() => clearInterval(timer));
-  const shortcutReady = () => connected() && !confirm() && !busy() && page() !== "form";
+  const dialogOpen = () =>
+    page() === "form" || !!confirm() || messages.open() || (pendingWrite() && showRecovery());
+  const overlayOpen = () => dialogOpen() || openMenus.size > 0;
+  const searchReady = () => connected() && !overlayOpen();
+  const shortcutReady = () => searchReady() && !busy();
+  let activeArea: "list" | "filter" | "content" = "content";
+  effect(() => {
+    // A bound Escape consumes the key even if the handler returns early.
+    if (!connected() || dialogOpen()) return;
+    cleanup(
+      keymap.bind(
+        "escape",
+        () => {
+          if (openMenus.size) return;
+          const list = listVisible() && !trashView();
+          const filterVisible = list && filtering();
+          if (findVisible() && activeArea === "content") setEditorFind(false);
+          else if (
+            list &&
+            (batch() || checked().length) &&
+            !(filterVisible && activeArea === "filter")
+          )
+            resetSelection();
+          else if (
+            filterVisible &&
+            (activeArea !== "content" || narrow() || (editorVisible() && !findVisible()))
+          ) {
+            filtering.set(false);
+            filter.set("");
+          } else if (narrow() && sidebar()) toggleSidebar();
+          else if (panelPage()) backToParent();
+          else if (findVisible()) setEditorFind(false);
+          else resetSelection();
+        },
+        { when: "always", overFocused: true },
+      ),
+    );
+  });
   keymap.bind(
     {
       "mod+s": () => {
         if (shortcutReady() && editable() && page() === "editor") run("save");
       },
       "mod+f": () => {
-        if (shortcutReady() && page() === "editor") searching.set(true);
+        if (searchReady() && page() === "editor") setEditorFind(true);
       },
       "mod+shift+f": () => {
-        if (shortcutReady()) panel("find");
+        if (searchReady()) panel("find");
       },
       "mod+n": () => {
         if (shortcutReady()) form();
@@ -2129,19 +2528,18 @@ function App() {
         if (shortcutReady()) panel("settings");
       },
       "mod+/": () => {
-        if (!editable() || page() !== "editor" || !editor || confirm() || !connected()) return;
+        if (!editor || !canComment()) return;
         const ref = editor,
           id = key();
         ref
           .selections()
           .then(async (selections) => {
-            if (ref !== editor || key() !== id || !editable() || page() !== "editor") return;
+            if (ref !== editor || key() !== id || !canComment()) return;
             const text = content();
             const edits = lineEdits(text, selections);
             if (!edits.length) return;
             await ref.edit(edits);
-            if (selections.length !== 1 || ref !== editor || key() !== id || page() !== "editor")
-              return;
+            if (selections.length !== 1 || ref !== editor || key() !== id || !canComment()) return;
             const { anchor, head } = selections[0];
             if (anchor.line !== head.line || anchor.column !== head.column) return;
             const lines = text.split("\n"),
@@ -2242,7 +2640,7 @@ function App() {
             <Scroll class="flex-1">
               <Each of={flatten(state().root, closed())}>
                 {(n) => (
-                  <View class={row} style={{ paddingLeft: treeIndent(n().depth) }}>
+                  <View class={wrap} style={{ paddingLeft: treeIndent(n().depth) }}>
                     <If when={n().type === "folder"} else={<View class="w-3" />}>
                       <FolderArrow id={n().id} />
                     </If>
@@ -2255,7 +2653,8 @@ function App() {
                     <View
                       role="button"
                       focusable
-                      class="flex-1 py-2"
+                      disabled={busy()}
+                      class="flex-1 py-2 disabled:opacity-50"
                       onPress={(e) => {
                         if (!confirm() && !busy() && (e.clickCount === 2 || !e.clickCount)) {
                           const id = n().id;
@@ -2343,24 +2742,12 @@ function App() {
       }}
       onMouseUp={finishResize}
       onMouseLeave={finishResize}
-      onKeyDown={(e) => {
-        if (e.key === "Escape") {
-          if (page() === "form") return closeForm();
-          checked.set([]);
-          batch.set(false);
-          searching.set(false);
-          filtering.set(false);
-          filter.set("");
-          if (page() !== "editor") panel("editor");
-          return;
-        }
-      }}
     >
       <If when={!connected() && !browser}>
         <View class="flex-1 items-center justify-center gap-4 bg-background">
           <Text class="text-2xl font-semibold text-foreground">SwitchHosts</Text>
           <If when={startupFailed()}>
-            <Action label={t("sync")} run={() => run("state")} />
+            <Action disabled={busy()} label={t("sync")} run={() => run("state")} />
           </If>
         </View>
       </If>
@@ -2383,17 +2770,17 @@ function App() {
               onChange={(e) => loginPassword.set(e.value)}
               onSubmit={() => run("state")}
             />
-            <Action primary label={t("connect_to_local_service")} run={() => run("state")} />
+            <Action
+              disabled={busy()}
+              primary
+              label={t("connect_to_local_service")}
+              run={() => run("state")}
+            />
             <View class={row}>
               <Action label="中文" run={() => changeLanguage("zh")} />
               <Action label="EN" run={() => changeLanguage("en")} />
-              <Action label={t("language")} run={() => showLanguages.update((v) => !v)} />
+              <LanguageOptions />
             </View>
-            <If when={showLanguages()}>
-              <Scroll class="h-36">
-                <LanguageOptions />
-              </Scroll>
-            </If>
           </View>
         </View>
       </If>
@@ -2412,7 +2799,7 @@ function App() {
             role="alertdialog"
             animation="fade"
             backdropClass="bg-black/25"
-            class="rounded-xl border border-border bg-background p-5 gap-4 shadow-lg"
+            class="m-auto rounded-xl border border-border bg-background p-5 gap-4 shadow-lg"
             style={{ width: Math.min(460, windowSize().width - 24) }}
             onOpenChange={() => showRecovery.set(false)}
           >
@@ -2423,6 +2810,7 @@ function App() {
             </View>
             <Text class="text-sm text-foreground">{t("a_write_was_interrupted_check")}</Text>
             <Action
+              disabled={busy()}
               label={t("restore_previous_content")}
               run={() => {
                 showRecovery.set(false);
@@ -2430,6 +2818,7 @@ function App() {
               }}
             />
             <Action
+              disabled={busy()}
               label={t("keep_current_file")}
               run={() => {
                 showRecovery.set(false);
@@ -2447,9 +2836,9 @@ function App() {
             <Tool
               icon={(narrow() ? sidebar() : !collapsed()) ? "leftClose" : "leftOpen"}
               label={t("profiles")}
-              run={() => (narrow() ? sidebar.update((v) => !v) : collapsed.update((v) => !v))}
+              run={toggleSidebar}
             />
-            <Tool icon="plus" label={t("new")} run={() => form()} />
+            <Tool disabled={busy()} icon="plus" label={t("new")} run={() => form()} />
           </View>
           <View
             class="flex-row items-center justify-center gap-2"
@@ -2485,7 +2874,7 @@ function App() {
               <ProfileToggle item={selected()!} label={title()} />
             </If>
             <If when={!!draft()}>
-              <Tool icon="save" label={t("apply")} run={() => run("save")} />
+              <Tool disabled={busy()} icon="save" label={t("apply")} run={() => run("save")} />
             </If>
             <If when={state().pending}>
               <Tool
@@ -2502,12 +2891,13 @@ function App() {
               run={messages.show}
             />
             <Tool
-              icon={details() ? "rightClose" : "rightOpen"}
+              icon={detailsVisible() ? "rightClose" : "rightOpen"}
               label={t("details")}
-              selected={details()}
+              selected={detailsVisible()}
               run={() => {
+                const show = !detailsVisible();
                 panel("editor");
-                details.update((v) => !v);
+                details.set(show);
               }}
             />
           </View>
@@ -2534,54 +2924,73 @@ function App() {
         </If>
         <View testID="workspace" class="flex-1 flex-row bg-muted/50 pr-2">
           <If when={!narrow() || sidebar()}>
-            <View class="items-center gap-4 pt-2 pb-3 w-11">
+            <Scroll
+              class="w-11"
+              onLayout={(e) => railHeight.set(e.bounds.size.height)}
+              contentClass={
+                "grow items-center pt-2 pb-3 " + (railHeight() < 308 ? "gap-1" : "gap-4")
+              }
+            >
               <Tool
+                rail
                 icon="list"
                 label={t("profiles")}
-                selected={page() === "editor" && !collapsed() && !trashView()}
-                run={() => {
-                  panel("editor");
-                  collapsed.set(false);
-                  trashView.set(false);
-                  if (trashed()) choose(systemView);
-                  sidebar.set(true);
-                }}
+                selected={
+                  page() === "editor" &&
+                  !openingSearch() &&
+                  listVisible() &&
+                  !trashView() &&
+                  !previewVisible()
+                }
+                disabled={!!trashed() && busy()}
+                run={showProfiles}
               />
               <Tool
+                rail
                 icon="search"
                 label={t("find_and_replace")}
-                selected={page() === "find"}
+                selected={globalSearchVisible()}
+                disabled={panelBlocked()}
                 run={() => panel("find")}
               />
               <Tool
+                rail
                 icon="history"
                 label={t("history")}
                 selected={page() === "history"}
+                disabled={panelBlocked()}
                 run={() => panel("history")}
               />
               <View class="flex-1" />
               <Tool
+                disabled={busy()}
+                rail
                 icon="layers"
                 label={t("merged_preview")}
-                selected={specialView() === "preview"}
+                selected={previewVisible() && !(listVisible() && trashView())}
                 run={() => choose({ view: "preview" })}
               />
               <Tool
+                rail
                 icon="trash"
                 label={t("trash_alt_alt")}
-                selected={trashView()}
+                selected={page() === "editor" && !openingSearch() && listVisible() && trashView()}
+                disabled={panelBlocked()}
                 run={() => panel("trash")}
               />
               <Tool
+                rail
                 icon="settings"
                 label={t("settings_and_backups")}
-                selected={page() === "settings"}
+                selected={settingsActive()}
+                disabled={panelBlocked()}
                 run={() => panel("settings")}
               />
-            </View>
+            </Scroll>
           </If>
-          <If when={narrow() ? sidebar() : !collapsed()}>
+          <If when={listVisible()}>
             <View
+              onTouchStartCapture={() => (activeArea = "list")}
               class="border border-border rounded-l-md bg-background px-2 pt-1"
               style={{
                 width: narrow() ? windowSize().width - 52 : listWidth(),
@@ -2594,6 +3003,7 @@ function App() {
                   </Text>
                   <If when={state().trash.length}>
                     <Tool
+                      disabled={busy()}
                       icon="trash"
                       small
                       label={t("empty_trash")}
@@ -2607,8 +3017,7 @@ function App() {
                   </If>
                   <Each of={state().trash} key={(n) => n.id}>
                     {(n) => (
-                      <ContextMenu
-                        popupClass={popup}
+                      <ProfileMenu
                         trigger={
                           <View
                             class={
@@ -2619,7 +3028,8 @@ function App() {
                             <View
                               role="button"
                               focusable
-                              class="flex-1 h-full flex-row items-center gap-2"
+                              class="flex-1 h-full flex-row items-center gap-2 disabled:opacity-50"
+                              disabled={busy()}
                               onPress={() => choose(n().id)}
                             >
                               <Glyph icon={symbols[n().type]} small />
@@ -2631,12 +3041,14 @@ function App() {
                               </Text>
                             </View>
                             <Tool
+                              disabled={busy()}
                               icon="rotateccw"
                               small
                               label={t("restore")}
                               run={() => run("restore", { id: n().id })}
                             />
                             <Tool
+                              disabled={busy()}
                               icon="trash"
                               small
                               label={t("delete_forever")}
@@ -2646,18 +3058,20 @@ function App() {
                         }
                       >
                         <Choice
+                          disabled={busy()}
                           icon="rotateccw"
                           label={t("restore")}
                           run={() => run("restore", { id: n().id })}
                         />
                         <MenuSeparator class="my-1 h-px bg-border" />
                         <Choice
+                          disabled={busy()}
                           danger
                           icon="trash"
                           label={t("delete_forever")}
                           run={() => run("purge", { id: n().id })}
                         />
-                      </ContextMenu>
+                      </ProfileMenu>
                     )}
                   </Each>
                 </Scroll>
@@ -2667,15 +3081,14 @@ function App() {
                   <View
                     role="button"
                     focusable
+                    disabled={busy()}
                     onPress={() => choose(systemView)}
                     class={
-                      "flex-row flex-1 items-center gap-2 pl-5 h-8 rounded " +
-                      (specialView() === "system" && !checked().length
-                        ? "bg-blue-500/15"
-                        : "hover:bg-muted")
+                      "flex-row flex-1 items-center gap-2 pl-5 h-8 rounded disabled:opacity-50 " +
+                      (systemMarked() ? "bg-blue-500/15" : "hover:bg-muted")
                     }
                   >
-                    <Glyph icon="monitor" small active={specialView() === "system"} />
+                    <Glyph icon="monitor" small active={systemMarked()} />
                     <Text class="text-sm text-foreground">{t("system_hosts")}</Text>
                   </View>
                   <Tool
@@ -2684,6 +3097,7 @@ function App() {
                     label={t("search_names_or_domains")}
                     selected={filtering()}
                     run={() => {
+                      activeArea = filtering() ? "list" : "filter";
                       filtering.update((v) => !v);
                       filter.set("");
                     }}
@@ -2692,20 +3106,26 @@ function App() {
                 <If when={filtering()}>
                   <Input
                     class={field + " mt-2"}
+                    testID="profile-filter"
                     placeholder={t("search_names_or_domains")}
+                    ref={(r) => (filterInput = r)}
+                    autoFocus={focusFilter}
+                    onFocus={() => {
+                      focusFilter = false;
+                      activeArea = "filter";
+                    }}
+                    onTouchStartCapture={() => (activeArea = "filter")}
                     value={filter()}
                     onChange={(e) => filter.set(e.value)}
                   />
                 </If>
-                <ContextMenu
+                <ProfileMenu
                   class="flex-1"
-                  popupClass={popup}
                   trigger={
-                    <Scroll class="flex-1">
+                    <Scroll class="flex-1" onFocusIn={() => (activeArea = "list")}>
                       <Each of={visible()} key={(n) => n.id}>
                         {(n) => (
-                          <ContextMenu
-                            popupClass={popup}
+                          <ProfileMenu
                             trigger={
                               <View
                                 onMouseEnter={() => hovered.set(n().id)}
@@ -2720,6 +3140,7 @@ function App() {
                                   dropping.set("");
                                   hovered.set("");
                                   if (
+                                    busy() ||
                                     typeof e.value !== "string" ||
                                     !rows().some((r) => r.id === e.value) ||
                                     targets(e.value).includes(n().id)
@@ -2760,9 +3181,11 @@ function App() {
                                 <View
                                   role="button"
                                   focusable
-                                  dragValue={n().id}
+                                  disabled={busy()}
+                                  accessibilityState={{ selected: isMarked(n().id) }}
+                                  dragValue={busy() ? undefined : n().id}
                                   onPress={(e) => selectRow(n().id, e.modifiers)}
-                                  class="flex-1 flex-row h-full items-center gap-2"
+                                  class="flex-1 flex-row h-full items-center gap-2 disabled:opacity-50"
                                 >
                                   <Glyph
                                     small
@@ -2786,6 +3209,7 @@ function App() {
                                 </View>
                                 <If when={hovered() === n().id}>
                                   <Tool
+                                    disabled={busy()}
                                     small
                                     icon="pencil"
                                     label={t("edit")}
@@ -2796,12 +3220,17 @@ function App() {
                               </View>
                             }
                           >
-                            <Choice label={t("edit")} icon="pencil" run={() => form(n())} />
+                            <Choice
+                              disabled={busy()}
+                              label={t("edit")}
+                              icon="pencil"
+                              run={() => form(n())}
+                            />
                             <If when={n().type === "remote" || canRefreshTargets(n().id)}>
                               <Choice
                                 icon="sync"
                                 label={t("refresh")}
-                                disabled={!canRefreshTargets(n().id)}
+                                disabled={busy() || !canRefreshTargets(n().id)}
                                 run={() => {
                                   const ids = targets(n().id);
                                   if (ids.length > 1) refreshAll(ids);
@@ -2818,9 +3247,10 @@ function App() {
                                   ? t("trash") + targets(n().id).length
                                   : t("move_to_trash")
                               }
+                              disabled={busy()}
                               run={() => trashRows(n().id)}
                             />
-                          </ContextMenu>
+                          </ProfileMenu>
                         )}
                       </Each>
                       <If when={!visible().length}>
@@ -2831,19 +3261,14 @@ function App() {
                     </Scroll>
                   }
                 >
-                  <Choice icon="plus" label={t("new")} run={() => form()} />
-                </ContextMenu>
+                  <Choice disabled={busy()} icon="plus" label={t("new")} run={() => form()} />
+                </ProfileMenu>
                 <If when={batch() || checked().length > 0}>
                   <View class={row}>
-                    <Action
-                      label={t("cancel")}
-                      run={() => {
-                        batch.set(false);
-                        checked.set([]);
-                      }}
-                    />
+                    <Action label={t("cancel")} run={() => resetSelection()} />
                     <If when={checked().length}>
                       <Action
+                        disabled={busy()}
                         icon="trash"
                         label={t("trash") + checked().length}
                         run={() => trashRows(checked()[0])}
@@ -2861,48 +3286,88 @@ function App() {
               onPressDown={() => (resizing = "left")}
             />
           </If>
-          <If when={!narrow() || (!sidebar() && !(details() && page() === "editor"))}>
-            <View class="flex-1 bg-background border-y border-r rounded-r-md border-border">
+          <If when={contentVisible()}>
+            <View
+              class="flex-1 bg-background border-y border-r rounded-r-md border-border"
+              onFocusIn={() => (activeArea = "content")}
+              onTouchStartCapture={() => (activeArea = "content")}
+            >
               <If when={page() === "editor" || page() === "form"}>
-                <If when={searching()}>
-                  <View class="flex-row flex-wrap items-center gap-2 p-3 border-b border-border">
-                    <Input
-                      class={field + " flex-1"}
-                      placeholder={t("find")}
-                      value={query()}
-                      onChange={(e) => query.set(e.value)}
-                    />
-                    <Text class={muted}>{matches()}</Text>
-                    <Action
-                      label={t("regex")}
-                      selected={regex()}
-                      run={() => regex.update((v) => !v)}
-                    />
-                    <Action label={t("previous")} run={() => editor?.run("findPrevious")} />
-                    <Action label={t("next")} run={() => editor?.run("findNext")} />
-                    <If when={editable()}>
-                      <Input
-                        class={field + " flex-1"}
-                        placeholder={t("replace_with")}
-                        value={replacement()}
-                        onChange={(e) => replacement.set(e.value)}
-                      />
-                      <Action label={t("replace_one")} run={() => editor?.replace(replacement())} />
-                      <Action
-                        label={t("replace_all")}
-                        run={() => editor?.replaceAll(replacement()).catch(fail)}
-                      />
-                    </If>
-                  </View>
+                <If when={findVisible()}>
+                  <Scroll class="border-b border-border" style={{ maxHeight: "45%" }}>
+                    <View class="gap-2 p-3">
+                      <View class={wrap}>
+                        <Input
+                          class={field + " flex-1 min-w-32"}
+                          testID="editor-find"
+                          autoFocus={focusFind}
+                          onFocus={() => (focusFind = false)}
+                          ref={(r) => (findInput = r)}
+                          placeholder={t("find")}
+                          value={query()}
+                          onChange={(e) => query.set(e.value)}
+                        />
+                        <Text class={muted}>{matches()}</Text>
+                        <Action
+                          label={t("regex")}
+                          selected={regex()}
+                          run={() => regex.update((v) => !v)}
+                        />
+                        <Action
+                          label={t("match_case")}
+                          selected={editorCase()}
+                          run={() => editorCase.update((v) => !v)}
+                        />
+                        <Action
+                          disabled={!hasMatches()}
+                          label={t("previous")}
+                          run={() => editor?.run("findPrevious")}
+                        />
+                        <Action
+                          disabled={!hasMatches()}
+                          label={t("next")}
+                          run={() => editor?.run("findNext")}
+                        />
+                      </View>
+                      <If when={editable()}>
+                        <View class={wrap}>
+                          <Input
+                            class={field + " flex-1 min-w-32"}
+                            placeholder={t("replace_with")}
+                            value={replacement()}
+                            onChange={(e) => replacement.set(e.value)}
+                          />
+                          <Action
+                            disabled={!hasMatches()}
+                            label={t("replace_one")}
+                            run={() => editor?.replace(replacement())}
+                          />
+                          <Action
+                            disabled={!hasMatches()}
+                            label={t("replace_all")}
+                            run={() => editor?.replaceAll(replacement()).catch(fail)}
+                          />
+                        </View>
+                      </If>
+                    </View>
+                  </Scroll>
                 </If>
                 <If
-                  when={selected()?.type === "folder"}
+                  when={folderSelected()}
                   else={
                     <Editor
-                      onFocus={suspendAutoSave}
-                      onBlur={scheduleSave}
+                      autoFocus={focusEditor}
+                      onFocus={() => {
+                        focusEditor = false;
+                        focusedEditor = editor;
+                        suspendAutoSave();
+                      }}
+                      onBlur={() => {
+                        focusedEditor = undefined;
+                        scheduleSave();
+                      }}
                       ref={(r) => (editor = r)}
-                      class="flex-1 bg-background"
+                      class={openingSearch() ? "hidden" : "flex-1 bg-background"}
                       value={content()}
                       lineNumbers
                       onLineNumberPress={({ line }) => {
@@ -2943,18 +3408,25 @@ function App() {
                     <Each of={selected()?.children}>
                       {(n) => (
                         <Action
+                          disabled={busy()}
                           icon={symbols[n().type]}
                           label={n().title}
                           run={() => choose(n().id)}
                         />
                       )}
                     </Each>
-                    <Action icon="fileplus" label={t("add_child")} run={() => form()} />
+                    <Action
+                      disabled={busy()}
+                      icon="fileplus"
+                      label={t("add_child")}
+                      run={() => form()}
+                    />
                   </Scroll>
                 </If>
                 <View>
                   <If when={specialView() === "history"}>
                     <Action
+                      disabled={busy()}
                       icon="fileplus"
                       label={t("new_from_snapshot")}
                       run={() => {
@@ -2965,13 +3437,16 @@ function App() {
                     />
                   </If>
                 </View>
+                <If when={editorVisible() && !confirm()}>
+                  <MessageToast center={messages} inline />
+                </If>
               </If>
-              <If when={page() !== "editor" && page() !== "form"}>
+              <If when={panelPage()}>
                 <Scroll class="flex-1">
                   <View class="gap-4 p-6">
-                    <View class="flex-row items-center justify-between">
-                      <Text class="text-xl font-semibold text-foreground">
-                        {page() === "find"
+                    <View class={wrap}>
+                      <Text class="flex-1 text-xl font-semibold text-foreground">
+                        {globalSearchVisible()
                           ? t("find_and_replace")
                           : page() === "import"
                             ? t("import_preview")
@@ -2981,27 +3456,18 @@ function App() {
                                 ? t("history")
                                 : t("trash_alt_alt")}
                       </Text>
-                      <Action
-                        icon="circlex"
-                        label={t("back")}
-                        run={() => panel(page() === "import" ? "settings" : "editor")}
-                      />
+                      <Action icon="circlex" label={t("back")} run={backToParent} />
                     </View>
-                    <If when={page() === "find"}>
+                    <If when={globalSearchVisible()}>
+                      <GlobalSearchInput />
                       <Input
-                        class={field}
-                        testID="global-search"
-                        placeholder={t("search_all_saved_sources")}
-                        value={globalQuery()}
-                        onChange={(e) => globalQuery.set(e.value)}
-                      />
-                      <Input
+                        testID="global-replace"
                         class={field}
                         placeholder={t("replace_with")}
                         value={globalReplace()}
                         onChange={(e) => globalReplace.set(e.value)}
                       />
-                      <View class="flex-row flex-wrap">
+                      <View class={wrap}>
                         <Action
                           label={t("regex")}
                           selected={globalRegex()}
@@ -3014,17 +3480,22 @@ function App() {
                         />
                         <Action
                           primary
+                          disabled={
+                            busy() || !results()?.profiles.some((hit) => hit.type === "local")
+                          }
                           label={t("replace_all_local_matches")}
                           run={() => replaceAll()}
                         />
                       </View>
-                      <View class="flex-row flex-wrap">
-                        <Each of={replaceHistory()}>
-                          {(v) => <Action label={v()} run={() => globalReplace.set(v())} />}
-                        </Each>
-                      </View>
-                      <If when={!globalQuery()}>
-                        <View class="flex-row flex-wrap">
+                      <If when={replaceHistory().length > 0}>
+                        <View class={wrap}>
+                          <Each of={replaceHistory()}>
+                            {(v) => <Action label={v()} run={() => globalReplace.set(v())} />}
+                          </Each>
+                        </View>
+                      </If>
+                      <If when={!globalQuery() && findHistory().length > 0}>
+                        <View class={wrap}>
                           <Each of={findHistory()}>
                             {(q) => (
                               <Action
@@ -3095,13 +3566,15 @@ function App() {
                                 (i() === activeHit() ? " bg-blue-500/15" : "")
                               }
                             >
-                              <View class="flex-row items-center">
+                              <View class="flex-row items-center gap-2">
                                 <View
+                                  class={narrow() ? "flex-1" : ""}
                                   style={{
                                     width: narrow() ? undefined : resultWidth(),
                                   }}
                                 >
                                   <Action
+                                    disabled={busy()}
                                     icon={symbols[hit().type]}
                                     label={
                                       hit().title +
@@ -3127,7 +3600,7 @@ function App() {
                                         query.set(globalQuery());
                                         regex.set(globalRegex());
                                         editorCase.set(caseSensitive());
-                                        searching.set(true);
+                                        setEditorFind(true);
                                         requestAnimationFrame(() =>
                                           editor?.setSelections([
                                             {
@@ -3141,13 +3614,14 @@ function App() {
                                   />
                                 </View>
                                 <If when={!narrow()}>
-                                  <Text class={muted + " flex-1 pl-3"} style={{ numberOfLines: 2 }}>
+                                  <Text class={muted + " flex-1 pl-1"} style={{ numberOfLines: 2 }}>
                                     {hit().excerpt}
                                   </Text>
                                 </If>
                                 <If when={hit().type === "local"}>
                                   <Action
                                     label={t("replace_one")}
+                                    disabled={busy()}
                                     run={() => replaceAll(hit().id, hit().index, hit().length)}
                                   />
                                 </If>
@@ -3161,14 +3635,438 @@ function App() {
                       </If>
                     </If>
                     <If when={page() === "settings"}>
+                      <View class={section}>
+                        <View class={wrap}>
+                          <Text class="flex-1 text-sm text-foreground">{t("language")}</Text>
+                          <LanguageOptions />
+                        </View>
+                        <View class={wrap}>
+                          <Text class="text-sm text-foreground mr-auto">{t("appearance")}</Text>
+                          <Each of={["system", "light", "dark"] as const}>
+                            {(option) => (
+                              <Action
+                                selected={option() === theme()}
+                                label={
+                                  option() === "system"
+                                    ? t("system")
+                                    : option() === "light"
+                                      ? t("light")
+                                      : t("dark")
+                                }
+                                run={() => {
+                                  theme.set(option());
+                                  setColorScheme(option());
+                                  savePreference("theme", option());
+                                }}
+                              />
+                            )}
+                          </Each>
+                        </View>
+                      </View>
+                      <View class={section}>
+                        <Text class={heading}>{t("profiles")}</Text>
+                        <Each
+                          of={
+                            [
+                              "single",
+                              "multi_chose_folder_switch_all",
+                              "dedup",
+                              "overwrite",
+                            ] as const
+                          }
+                        >
+                          {(k) => {
+                            const label = () =>
+                              k() === "single"
+                                ? t("single_choice_by_default")
+                                : k() === "multi_chose_folder_switch_all"
+                                  ? t("switch_all")
+                                  : k() === "dedup"
+                                    ? t("remove_duplicate_records_when_merging")
+                                    : t("overwrite_the_entire_hosts_file");
+                            return (
+                              <View class={row}>
+                                <Toggle
+                                  label={label()}
+                                  disabled={busy()}
+                                  value={state()[k()]}
+                                  change={(on) =>
+                                    run("settings", {
+                                      single: state().single,
+                                      dedup: state().dedup,
+                                      overwrite: state().overwrite,
+                                      [k()]: on,
+                                    })
+                                  }
+                                />
+                                <Text class="flex-1 text-sm text-foreground">{label()}</Text>
+                              </View>
+                            );
+                          }}
+                        </Each>
+                      </View>
+                      <If when={isAvailable}>
+                        <View class={section}>
+                          <Text class={heading}>SwitchHosts</Text>
+                          <View class={row}>
+                            <Toggle
+                              disabled={busy()}
+                              label={t("launch_at_login")}
+                              value={login()}
+                              change={(on) =>
+                                guard(async () => {
+                                  await Application.setLaunchAtLogin(on);
+                                  login.set(await Application.launchAtLogin());
+                                })
+                              }
+                            />
+                            <Text class="text-sm text-foreground">
+                              {t("launch_the_desktop_app_at")}
+                            </Text>
+                          </View>
+                          <Each of={desktopKeys}>
+                            {(key) => (
+                              <View class={row}>
+                                <Toggle
+                                  label={prefLabel(key())}
+                                  value={desktopPrefs[key()]()}
+                                  disabled={key() === "lightweight" && !stay()}
+                                  change={(v) => setDesktopPref(key(), v).catch(localFailure())}
+                                />
+                                <Text class="flex-1 text-sm text-foreground">
+                                  {prefLabel(key())}
+                                </Text>
+                              </View>
+                            )}
+                          </Each>
+                          <Action
+                            disabled={busy()}
+                            label={t("check_update")}
+                            run={() => guard(() => checkUpdate(true))}
+                          />
+                          <If when={release()}>
+                            <Action
+                              label={
+                                t(release()?.canInstall ? "install" : "download") +
+                                " " +
+                                release()?.tag
+                              }
+                              run={getUpdate}
+                            />
+                          </If>
+                        </View>
+                      </If>
+                      <View class={section}>
+                        <Text class={heading}>{t("subscriptions_and_dns")}</Text>
+                        <View class={row}>
+                          <Toggle
+                            label={t("refresh_on_startup")}
+                            value={startup.value()}
+                            change={(v) => startup.set(v)}
+                          />
+                          <Text class="flex-1 text-sm text-foreground">
+                            {t("refresh_authorized_sources_when_the")}
+                          </Text>
+                        </View>
+                        <Text class={muted}>{t("optional_http_https_socks5_proxy")}</Text>
+                        <Input
+                          class={field}
+                          accessibilityLabel={t("optional_http_https_socks5_proxy")}
+                          value={proxy.value()}
+                          onChange={(e) => proxy.set(e.value)}
+                        />
+                        <Text class={muted}>DNS</Text>
+                        <View class={wrap}>
+                          <Each of={["alidns", "dnspod", "cloudflare", "google", "custom"]}>
+                            {(id) => (
+                              <Action
+                                label={
+                                  id() === "custom"
+                                    ? t("custom")
+                                    : (state().providers[id()] ?? id())
+                                }
+                                selected={provider.value() === id()}
+                                run={() => provider.set(id())}
+                              />
+                            )}
+                          </Each>
+                        </View>
+                        <If when={provider.value() === "custom"}>
+                          <Input
+                            class={field}
+                            placeholder={t("doh_json_url_containing_domain")}
+                            value={custom.value()}
+                            onChange={(e) => custom.set(e.value)}
+                          />
+                        </If>
+                        <If when={networkFields.some((field) => field.pending() !== undefined)}>
+                          <Action
+                            label={t("restore_edits")}
+                            run={() => networkFields.forEach((field) => field.restore())}
+                          />
+                        </If>
+                        <Action
+                          primary
+                          disabled={busy()}
+                          label={t("save_network_settings")}
+                          icon="save"
+                          run={() =>
+                            run("network", {
+                              ...networkBase,
+                              proxy: proxy.value(),
+                              dns: provider.value(),
+                              custom: custom.value(),
+                              startup: startup.value(),
+                            })
+                          }
+                        />
+                      </View>
+                      <If when={!browser}>
+                        <View class={section}>
+                          <Text class={heading}>Web</Text>
+                          <If when={!browser && !webScope()}>
+                            <Action
+                              icon="sync"
+                              disabled={busy()}
+                              label={t("sync") + " · " + t("web_control")}
+                              run={() => guard(() => webSettings("read"))}
+                            />
+                          </If>
+                          <If when={!browser && !!webScope()}>
+                            <View class={row}>
+                              <Toggle
+                                label={t("web_control")}
+                                value={webUrls().length > 0}
+                                disabled={busy()}
+                                change={(on) => guard(() => webSettings(on ? "start" : "stop"))}
+                              />
+                              <Text class="text-sm text-foreground">{t("web_control")}</Text>
+                            </View>
+                            <View class={row}>
+                              <Text class={muted}>{t("port")}</Text>
+                              <Input
+                                class={field + " flex-1"}
+                                value={webPort()}
+                                onChange={(e) => webPort.set(e.value)}
+                              />
+                              <If when={webUrls().length > 0}>
+                                <Action
+                                  disabled={busy()}
+                                  label={t("web_save")}
+                                  run={() => guard(() => webSettings("start"))}
+                                />
+                              </If>
+                            </View>
+                            <If when={!webUrls().length}>
+                              <Text class={muted}>{t("web_hosts")}</Text>
+                              <Input
+                                class={field}
+                                placeholder="127.0.0.1"
+                                value={webHosts()}
+                                onChange={(e) => webHosts.set(e.value)}
+                              />
+                              <Text class={muted}>{t("web_allow")}</Text>
+                              <Input
+                                class={field}
+                                placeholder="127.0.0.1"
+                                value={webAllow()}
+                                onChange={(e) => webAllow.set(e.value)}
+                              />
+                              <Text class={muted}>{t("web_hint")}</Text>
+                              <If when={!resetPassword()}>
+                                <Each of={passwords().map((_, i) => i)}>
+                                  {(i) => (
+                                    <Input
+                                      masked
+                                      class={field}
+                                      placeholder={
+                                        customPassword() ? t("keep_password") : t("random_password")
+                                      }
+                                      value={passwords()[i()]}
+                                      onChange={(e) =>
+                                        passwords.update((list) =>
+                                          list.map((v, n) => (n === i() ? e.value : v)),
+                                        )
+                                      }
+                                    />
+                                  )}
+                                </Each>
+                                <Action
+                                  label={t("more_password")}
+                                  run={() => passwords.update((list) => [...list, ""])}
+                                />
+                              </If>
+                              <If when={customPassword()}>
+                                <View class={row}>
+                                  <Toggle
+                                    label={t("reset_password")}
+                                    value={resetPassword()}
+                                    change={(v) => resetPassword.set(v)}
+                                  />
+                                  <Text class="text-sm text-foreground">{t("reset_password")}</Text>
+                                </View>
+                              </If>
+                              <Action
+                                disabled={busy()}
+                                label={t("web_save")}
+                                run={() => guard(() => webSettings("save"))}
+                              />
+                            </If>
+                            <If when={!!webUrls().length}>
+                              <Text class={muted}>{t("web_stop_edit")}</Text>
+                              <Each of={webUrls()}>
+                                {(url) => (
+                                  <Action
+                                    label={url()}
+                                    icon="globe"
+                                    run={() => openUrl(url()).catch(fail)}
+                                  />
+                                )}
+                              </Each>
+                              <If when={!!webCode()}>
+                                <Action
+                                  disabled={busy()}
+                                  label={t("copy_web_access_code")}
+                                  icon="copy"
+                                  run={() => copy(webCode())}
+                                />
+                              </If>
+                            </If>
+                          </If>
+                        </View>
+                      </If>
+                      <If when={isAvailable}>
+                        <If when={!sandbox()}>
+                          <View class={section}>
+                            <Text class={heading}>{t("post_apply_command")}</Text>
+                            <Text class={muted}>{t("command_hint")}</Text>
+                            <Input
+                              class={field}
+                              placeholder={t("post_apply_command")}
+                              value={command()}
+                              onChange={(e) => command.set(e.value)}
+                            />
+                            <Action
+                              disabled={busy()}
+                              label={t("save_command")}
+                              run={() => {
+                                const value = command();
+                                proceed = () =>
+                                  guard(async () => {
+                                    await request("", {
+                                      action: "saveCommand",
+                                      command: value,
+                                    });
+                                    messages.notify(t("saved"));
+                                  });
+                                confirm.set(t("command_hint") + " · " + value + "?");
+                              }}
+                            />
+                          </View>
+                        </If>
+                      </If>
+                      <View class={section}>
+                        <Text class={heading}>{t("switchhosts_v5_backups")}</Text>
+                        <Text class={muted}>{t("imports_start_disabled_refresh_remote")}</Text>
+                        <View class={wrap}>
+                          <Action
+                            disabled={busy()}
+                            icon="download"
+                            label={t("export")}
+                            run={exportData}
+                          />
+                          <If when={isAvailable}>
+                            <Action
+                              disabled={busy()}
+                              icon="fileup"
+                              label={t("choose_file")}
+                              run={() =>
+                                guard(async () => {
+                                  const revision = backupRevision;
+                                  const f = await FileDialog.openFile();
+                                  if (f) acceptBackup(revision, await fs.readFile(f, "utf8"), f);
+                                })
+                              }
+                            />
+                          </If>
+                          <Action
+                            disabled={busy() || !backup()}
+                            icon="copy"
+                            label={t("copy_json")}
+                            run={() => copy(backup())}
+                          />
+                        </View>
+                        <View class={row}>
+                          <Input
+                            class={field + " flex-1"}
+                            testID="backup-url"
+                            placeholder={t("backup_url")}
+                            value={backupUrl()}
+                            onChange={(e) => {
+                              backupRevision++;
+                              backupUrl.set(e.value);
+                            }}
+                          />
+                          <Action
+                            disabled={busy() || !backupUrl().trim()}
+                            label={t("fetch_backup")}
+                            run={previewUrl}
+                          />
+                        </View>
+                        <Input
+                          class={field + " h-40"}
+                          multiline
+                          placeholder={t("paste_backup_json")}
+                          testID="backup-json"
+                          value={backup()}
+                          onChange={(e) => {
+                            backupRevision++;
+                            backup.set(e.value);
+                            backupName.set("");
+                          }}
+                        />
+                        <Action
+                          primary
+                          disabled={busy() || !backup().trim()}
+                          label={t("preview_import")}
+                          run={previewImport}
+                        />
+                        <If when={isAvailable}>
+                          <Text class={muted}>{t("data_dir") + " · " + dataDir()}</Text>
+                          <View class={wrap}>
+                            <Action
+                              disabled={busy()}
+                              label={t("legacy_data")}
+                              run={() => directory("legacy")}
+                            />
+                            <If when={!fixedDir()}>
+                              <Action
+                                disabled={busy()}
+                                label={t("copy_data")}
+                                run={() => directory("copy")}
+                              />
+                              <Action
+                                disabled={busy()}
+                                label={t("open_data")}
+                                run={() => directory("open")}
+                              />
+                            </If>
+                          </View>
+                        </If>
+                      </View>
                       <Each of={legacyDrafts()}>
                         {(k) => (
                           <View class={row}>
                             <Text class={muted}>
                               {t("legacy_draft")} · {k().slice(6)}
                             </Text>
-                            <Action label={t("copy_alt")} run={() => guard(() => copyDraft(k()))} />
                             <Action
+                              disabled={busy()}
+                              label={t("copy_alt")}
+                              run={() => guard(() => copyDraft(k()))}
+                            />
+                            <Action
+                              disabled={busy()}
                               label={t("restore")}
                               run={() => {
                                 const source = k();
@@ -3186,347 +4084,6 @@ function App() {
                           </View>
                         )}
                       </Each>
-                      <If when={!browser && !webScope()}>
-                        <Action
-                          icon="sync"
-                          label={t("sync") + " · " + t("web_control")}
-                          run={() => guard(() => webSettings("read"))}
-                        />
-                      </If>
-                      <If when={!browser && !!webScope()}>
-                        <View class={row}>
-                          <Toggle
-                            label={t("web_control")}
-                            value={webUrls().length > 0}
-                            disabled={busy()}
-                            change={(on) => guard(() => webSettings(on ? "start" : "stop"))}
-                          />
-                          <Text class="text-sm text-foreground">{t("web_control")}</Text>
-                        </View>
-                        <View class={row}>
-                          <Text class={muted}>{t("port")}</Text>
-                          <Input
-                            class={field}
-                            value={webPort()}
-                            onChange={(e) => webPort.set(e.value)}
-                          />
-                          <If when={webUrls().length > 0}>
-                            <Action
-                              label={t("web_save")}
-                              run={() => guard(() => webSettings("start"))}
-                            />
-                          </If>
-                        </View>
-                        <If when={!webUrls().length}>
-                          <Text class={muted}>{t("web_hosts")}</Text>
-                          <Input
-                            class={field}
-                            placeholder="127.0.0.1"
-                            value={webHosts()}
-                            onChange={(e) => webHosts.set(e.value)}
-                          />
-                          <Text class={muted}>{t("web_allow")}</Text>
-                          <Input
-                            class={field}
-                            placeholder="127.0.0.1"
-                            value={webAllow()}
-                            onChange={(e) => webAllow.set(e.value)}
-                          />
-                          <Text class={muted}>{t("web_hint")}</Text>
-                          <If when={!resetPassword()}>
-                            <Each of={passwords().map((_, i) => i)}>
-                              {(i) => (
-                                <Input
-                                  masked
-                                  class={field}
-                                  placeholder={
-                                    customPassword() ? t("keep_password") : t("random_password")
-                                  }
-                                  value={passwords()[i()]}
-                                  onChange={(e) =>
-                                    passwords.update((list) =>
-                                      list.map((v, n) => (n === i() ? e.value : v)),
-                                    )
-                                  }
-                                />
-                              )}
-                            </Each>
-                            <Action
-                              label={t("more_password")}
-                              run={() => passwords.update((list) => [...list, ""])}
-                            />
-                          </If>
-                          <If when={customPassword()}>
-                            <View class={row}>
-                              <Toggle
-                                label={t("reset_password")}
-                                value={resetPassword()}
-                                change={(v) => resetPassword.set(v)}
-                              />
-                              <Text class="text-sm text-foreground">{t("reset_password")}</Text>
-                            </View>
-                          </If>
-                          <Action
-                            label={t("web_save")}
-                            run={() => guard(() => webSettings("save"))}
-                          />
-                        </If>
-                        <If when={!!webUrls().length}>
-                          <Text class={muted}>{t("web_stop_edit")}</Text>
-                          <Each of={webUrls()}>
-                            {(url) => (
-                              <Action
-                                label={url()}
-                                icon="globe"
-                                run={() => openUrl(url()).catch(fail)}
-                              />
-                            )}
-                          </Each>
-                          <If when={!!webCode()}>
-                            <Action
-                              label={t("copy_web_access_code")}
-                              icon="copy"
-                              run={() => copy(webCode())}
-                            />
-                          </If>
-                        </If>
-                      </If>
-                      <If when={isAvailable}>
-                        <Each of={desktopKeys}>
-                          {(key) => (
-                            <View class={row}>
-                              <Toggle
-                                label={prefLabel(key())}
-                                value={desktopPrefs[key()]()}
-                                disabled={key() === "lightweight" && !stay()}
-                                change={(v) => setDesktopPref(key(), v).catch(localFailure())}
-                              />
-                              <Text class="flex-1 text-sm text-foreground">{prefLabel(key())}</Text>
-                            </View>
-                          )}
-                        </Each>
-                        <Action
-                          label={t("check_update")}
-                          run={() => guard(() => checkUpdate(true))}
-                        />
-                        <If when={release()}>
-                          <Action
-                            label={
-                              t(release()?.canInstall ? "install" : "download") +
-                              " " +
-                              release()?.tag
-                            }
-                            run={getUpdate}
-                          />
-                        </If>
-                        <Text class={muted}>{t("data_dir") + " · " + dataDir()}</Text>
-                        <View class="flex-row flex-wrap">
-                          <Action label={t("legacy_data")} run={() => directory("legacy")} />
-                          <If when={!fixedDir()}>
-                            <Action label={t("copy_data")} run={() => directory("copy")} />
-                            <Action label={t("open_data")} run={() => directory("open")} />
-                          </If>
-                        </View>
-                        <If when={!sandbox()}>
-                          <Text class={muted}>{t("command_hint")}</Text>
-                          <Input
-                            class={field}
-                            placeholder={t("post_apply_command")}
-                            value={command()}
-                            onChange={(e) => command.set(e.value)}
-                          />
-                          <Action
-                            label={t("save_command")}
-                            run={() => {
-                              const value = command();
-                              proceed = () =>
-                                guard(async () => {
-                                  await request("", {
-                                    action: "saveCommand",
-                                    command: value,
-                                  });
-                                  messages.notify(t("saved"));
-                                });
-                              confirm.set(t("command_hint") + " · " + value + "?");
-                            }}
-                          />
-                        </If>
-                        <View class={row}>
-                          <Toggle
-                            label={t("launch_at_login")}
-                            value={login()}
-                            change={(on) =>
-                              guard(async () => {
-                                await Application.setLaunchAtLogin(on);
-                                login.set(await Application.launchAtLogin());
-                              })
-                            }
-                          />
-                          <Text class="text-sm text-foreground">
-                            {t("launch_the_desktop_app_at")}
-                          </Text>
-                        </View>
-                      </If>
-                      <LanguageOptions />
-                      <View class={row}>
-                        <Text class={muted}>{t("appearance")}</Text>
-                        <Each of={["system", "light", "dark"] as const}>
-                          {(option) => (
-                            <Action
-                              selected={option() === theme()}
-                              label={
-                                option() === "system"
-                                  ? t("system")
-                                  : option() === "light"
-                                    ? t("light")
-                                    : t("dark")
-                              }
-                              run={() => {
-                                theme.set(option());
-                                setColorScheme(option());
-                                savePreference("theme", option());
-                              }}
-                            />
-                          )}
-                        </Each>
-                      </View>
-                      <Each
-                        of={
-                          ["single", "multi_chose_folder_switch_all", "dedup", "overwrite"] as const
-                        }
-                      >
-                        {(k) => (
-                          <View class={row}>
-                            <Toggle
-                              label={k()}
-                              value={state()[k()]}
-                              change={(on) =>
-                                run("settings", {
-                                  single: state().single,
-                                  dedup: state().dedup,
-                                  overwrite: state().overwrite,
-                                  [k()]: on,
-                                })
-                              }
-                            />
-                            <Text class="text-foreground">
-                              {k() === "single"
-                                ? t("single_choice_by_default")
-                                : k() === "multi_chose_folder_switch_all"
-                                  ? t("switch_all")
-                                  : k() === "dedup"
-                                    ? t("remove_duplicate_records_when_merging")
-                                    : t("overwrite_the_entire_hosts_file")}
-                            </Text>
-                          </View>
-                        )}
-                      </Each>
-                      <Text class="text-base font-semibold text-foreground">
-                        {t("subscriptions_and_dns")}
-                      </Text>
-                      <View class={row}>
-                        <Toggle
-                          label={t("refresh_on_startup")}
-                          value={startup.value()}
-                          change={(v) => startup.set(v)}
-                        />
-                        <Text class="text-sm text-foreground">
-                          {t("refresh_authorized_sources_when_the")}
-                        </Text>
-                      </View>
-                      <Input
-                        class={field}
-                        placeholder={t("optional_http_https_socks5_proxy")}
-                        value={proxy.value()}
-                        onChange={(e) => proxy.set(e.value)}
-                      />
-                      <View class="flex-row flex-wrap">
-                        <Each of={["alidns", "dnspod", "cloudflare", "google", "custom"]}>
-                          {(id) => (
-                            <Action
-                              label={
-                                id() === "custom" ? t("custom") : (state().providers[id()] ?? id())
-                              }
-                              selected={provider.value() === id()}
-                              run={() => provider.set(id())}
-                            />
-                          )}
-                        </Each>
-                      </View>
-                      <If when={provider.value() === "custom"}>
-                        <Input
-                          class={field}
-                          placeholder={t("doh_json_url_containing_domain")}
-                          value={custom.value()}
-                          onChange={(e) => custom.set(e.value)}
-                        />
-                      </If>
-                      <If when={networkFields.some((field) => field.pending() !== undefined)}>
-                        <Action
-                          label={t("restore_edits")}
-                          run={() => networkFields.forEach((field) => field.restore())}
-                        />
-                      </If>
-                      <Action
-                        label={t("save_network_settings")}
-                        icon="save"
-                        run={() =>
-                          run("network", {
-                            ...networkBase,
-                            proxy: proxy.value(),
-                            dns: provider.value(),
-                            custom: custom.value(),
-                            startup: startup.value(),
-                          })
-                        }
-                      />
-                      <Text class="text-base font-semibold text-foreground">
-                        {t("switchhosts_v5_backups")}
-                      </Text>
-                      <Text class={muted}>{t("imports_start_disabled_refresh_remote")}</Text>
-                      <View class={row}>
-                        <Action icon="download" label={t("export")} run={exportData} />
-                        <If when={isAvailable}>
-                          <Action
-                            icon="fileup"
-                            label={t("choose_file")}
-                            run={() =>
-                              guard(async () => {
-                                const revision = backupRevision;
-                                const f = await FileDialog.openFile();
-                                if (f) acceptBackup(revision, await fs.readFile(f, "utf8"), f);
-                              })
-                            }
-                          />
-                        </If>
-                        <Action icon="copy" label={t("copy_json")} run={() => copy(backup())} />
-                      </View>
-                      <View class={row}>
-                        <Input
-                          class={field + " flex-1"}
-                          testID="backup-url"
-                          placeholder={t("backup_url")}
-                          value={backupUrl()}
-                          onChange={(e) => {
-                            backupRevision++;
-                            backupUrl.set(e.value);
-                          }}
-                        />
-                        <Action label={t("fetch_backup")} run={previewUrl} />
-                      </View>
-                      <Input
-                        class={field + " h-40"}
-                        multiline
-                        placeholder={t("paste_backup_json")}
-                        testID="backup-json"
-                        value={backup()}
-                        onChange={(e) => {
-                          backupRevision++;
-                          backup.set(e.value);
-                          backupName.set("");
-                        }}
-                      />
-                      <Action primary label={t("preview_import")} run={previewImport} />
                       <If when={browser}>
                         <Action
                           label={t("disconnect")}
@@ -3555,6 +4112,7 @@ function App() {
                       <If when={missingMembers().length > 0}>
                         <View class={row}>
                           <Toggle
+                            disabled={busy()}
                             label={t("skip_missing_members")}
                             value={skipMissing()}
                             change={(on) => skipMissing.set(on)}
@@ -3565,27 +4123,31 @@ function App() {
                       </If>
                       <View class={row}>
                         <Action
+                          disabled={busy()}
                           label={t("select_all")}
                           run={() => selectedImports.set(preview()!.root.flatMap(leaves))}
                         />
-                        <Action label={t("clear_selection")} run={() => selectedImports.set([])} />
+                        <Action
+                          disabled={busy()}
+                          label={t("clear_selection")}
+                          run={() => selectedImports.set([])}
+                        />
                       </View>
                       <Each of={incoming()}>
                         {(n) => (
-                          <View class={row} style={{ paddingLeft: treeIndent(n().depth) }}>
+                          <View class={wrap} style={{ paddingLeft: treeIndent(n().depth) }}>
                             <Toggle
+                              checkbox
+                              disabled={busy()}
+                              partial={
+                                leaves(n()).some((id) => importIds().has(id)) &&
+                                !leaves(n()).every((id) => importIds().has(id))
+                              }
                               label={n().title}
                               value={leaves(n()).every((id) => importIds().has(id))}
                               change={(on) => selectIncoming(n(), on)}
                             />
-                            <If
-                              when={
-                                leaves(n()).some((id) => importIds().has(id)) &&
-                                !leaves(n()).every((id) => importIds().has(id))
-                              }
-                            >
-                              <Text>{t("partial")}</Text>
-                            </If>
+
                             <If when={currentTitles().has(n().title)}>
                               <Text class={muted}>{t("same_name")}</Text>
                             </If>
@@ -3609,8 +4171,9 @@ function App() {
                           value={preview()?.entries[previewKey()] ?? ""}
                         />
                       </If>
-                      <View class="flex-row flex-wrap">
+                      <View class={wrap}>
                         <Action
+                          disabled={busy()}
                           label={t("merge_into_root")}
                           selected={!replacing() && !destination() && !newFolder().trim()}
                           run={() => {
@@ -3622,6 +4185,7 @@ function App() {
                         <Each of={rows().filter((n) => n.type === "folder")}>
                           {(f) => (
                             <Action
+                              disabled={busy()}
                               label={f().title}
                               icon="folder"
                               selected={!replacing() && destination() === f().id}
@@ -3634,6 +4198,7 @@ function App() {
                           )}
                         </Each>
                         <Action
+                          disabled={busy()}
                           label={t("replace_all_profiles")}
                           selected={replacing()}
                           run={() => {
@@ -3645,6 +4210,8 @@ function App() {
                       </View>
                       <Input
                         class={field}
+                        testID="import-folder"
+                        readonly={busy()}
                         placeholder={t("new_folder")}
                         value={newFolder()}
                         onChange={(e) => {
@@ -3689,19 +4256,23 @@ function App() {
                           disabled={busy()}
                           change={(v) => run("recording", { disabled: !v })}
                         />
+                        <Text class="text-sm text-foreground">{t("record_history")}</Text>
+                      </View>
+                      <View class={row}>
                         <Input
                           class={field + " flex-1"}
                           testID="history-limit"
                           value={limit.value()}
                           onChange={(e) => limit.set(e.value)}
                         />
-                        <Action label={t("save_limit")} run={() => saveLimit()} />
+                        <Action disabled={busy()} label={t("save_limit")} run={() => saveLimit()} />
                       </View>
                       <If when={limit.pending() !== undefined}>
                         <Action label={t("restore_edits")} run={limit.restore} />
                       </If>
                       <If when={historySelection().length > 0}>
                         <Action
+                          disabled={busy()}
                           label={t("delete") + " · " + historySelection().length}
                           run={() =>
                             run("deleteHistory", {
@@ -3712,8 +4283,10 @@ function App() {
                       </If>
                       <Each of={state().history}>
                         {(h, i) => (
-                          <View class={row}>
+                          <View class={wrap}>
                             <Toggle
+                              disabled={busy()}
+                              checkbox
                               label={h().date}
                               value={historySelection().includes(i())}
                               change={(on) =>
@@ -3723,6 +4296,7 @@ function App() {
                               }
                             />
                             <Action
+                              disabled={busy()}
                               label={new Date(h().date).toLocaleString()}
                               icon="history"
                               run={() =>
@@ -3734,6 +4308,7 @@ function App() {
                               }
                             />
                             <Action
+                              disabled={busy()}
                               label={t("delete")}
                               icon="trash"
                               run={() => run("deleteHistory", { index: i() })}
@@ -3742,37 +4317,43 @@ function App() {
                         )}
                       </Each>
                       <Action
+                        disabled={busy()}
                         icon="trash"
                         label={t("clear_history")}
                         run={() => run("clearHistory")}
                       />
-                      <Text class="text-base font-semibold text-foreground">
-                        {t("post_apply_command")}
-                      </Text>
+                      <If when={state().commands.length > 0}>
+                        <Text class={heading}>{t("post_apply_command")}</Text>
 
-                      <Each of={state().commands}>
-                        {(c, i) => (
-                          <View class={row}>
-                            <Text class="flex-1 text-sm text-foreground">
-                              {new Date(c().add_time_ms).toLocaleString()} ·{" "}
-                              {c().success ? t("success") : t("failed")} {c().stdout} {c().stderr}
-                            </Text>
-                            <Action
-                              icon="trash"
-                              label={t("delete")}
-                              run={() => run("deleteCommand", { index: i() })}
-                            />
-                          </View>
-                        )}
-                      </Each>
-                      <Action label={t("clear_command_history")} run={() => run("clearCommands")} />
+                        <Each of={state().commands}>
+                          {(c, i) => (
+                            <View class={row}>
+                              <Text class="flex-1 text-sm text-foreground">
+                                {new Date(c().add_time_ms).toLocaleString()} ·{" "}
+                                {c().success ? t("success") : t("failed")} {c().stdout} {c().stderr}
+                              </Text>
+                              <Action
+                                disabled={busy()}
+                                icon="trash"
+                                label={t("delete")}
+                                run={() => run("deleteCommand", { index: i() })}
+                              />
+                            </View>
+                          )}
+                        </Each>
+                        <Action
+                          disabled={busy()}
+                          label={t("clear_command_history")}
+                          run={() => run("clearCommands")}
+                        />
+                      </If>
                     </If>
                   </View>
                 </Scroll>
               </If>
             </View>
           </If>
-          <If when={details() && page() === "editor" && (!narrow() || !sidebar())}>
+          <If when={detailsVisible()}>
             <If when={!narrow()}>
               <View
                 class="w-1 -mx-0.5 z-10 hover:bg-blue-500/50"
@@ -3784,8 +4365,8 @@ function App() {
               class="border-y border-r border-border bg-background"
               style={{ width: narrow() ? windowSize().width - 8 : infoWidth() }}
             >
-              <View class="gap-3 p-4">
-                <Text class="text-base font-semibold text-foreground">{title()}</Text>
+              <View class="gap-2 p-3">
+                <Text class={heading}>{title()}</Text>
                 <Text class={muted}>{infoItem() ? t(infoItem()!.type) : state().path}</Text>
                 <If when={infoItem()?.type !== "folder" && infoItem()?.type !== "group"}>
                   <Text class={muted}>
@@ -3797,18 +4378,42 @@ function App() {
                     {state().overwrite ? t("overwrite") : t("append")} ·{" "}
                     {rows().filter((n) => n.on).length} {t("active")}
                   </Text>
-                  <Action icon="history" label={t("history")} run={() => panel("history")} />
+                  <Action
+                    menu
+                    icon="history"
+                    label={t("history")}
+                    disabled={panelBlocked()}
+                    run={() => panel("history")}
+                  />
                 </If>
                 <If when={trashed()}>
-                  <Action icon="rotateccw" label={t("restore")} run={() => run("restore")} />
-                  <Action icon="trash" label={t("delete_forever")} run={() => run("purge")} />
+                  <Action
+                    disabled={busy()}
+                    menu
+                    icon="rotateccw"
+                    label={t("restore")}
+                    run={() => run("restore")}
+                  />
+                  <Action
+                    disabled={busy()}
+                    menu
+                    icon="trash"
+                    label={t("delete_forever")}
+                    run={() => run("purge")}
+                  />
                 </If>
                 <If when={selected()}>
                   <View class={row}>
                     <ProfileToggle item={selected()!} label={title()} />
                     <Text class={muted}>{selected()?.on ? t("enabled") : t("disabled")}</Text>
                   </View>
-                  <Action icon="pencil" label={t("edit")} run={() => form(selected())} />
+                  <Action
+                    disabled={busy()}
+                    menu
+                    icon="pencil"
+                    label={t("edit")}
+                    run={() => form(selected())}
+                  />
                   <If when={selected()?.type === "remote"}>
                     <Text class={muted}>
                       {selected()?.source === "domain"
@@ -3858,9 +4463,10 @@ function App() {
                       </Text>
                     </If>
                     <Action
+                      menu
                       icon="sync"
                       label={t("refresh")}
-                      disabled={!canRefresh(selected())}
+                      disabled={busy() || !canRefresh(selected())}
                       run={() => run("refresh")}
                     />
                   </If>
@@ -3878,6 +4484,8 @@ function App() {
                     <Each of={selected()?.include}>
                       {(id) => (
                         <Action
+                          disabled={busy()}
+                          menu
                           icon="file"
                           label={rows().find((n) => n.id === id())?.title ?? id()}
                           run={() => {
@@ -3887,31 +4495,69 @@ function App() {
                       )}
                     </Each>
                   </If>
-                  <Action icon="upArrow" label={t("up")} run={() => run("up")} />
-                  <Action icon="downArrow" label={t("down")} run={() => run("down")} />
-                  <Action icon="copy" label={t("duplicate")} run={() => form(selected(), true)} />
                   <Action
+                    disabled={busy()}
+                    menu
+                    icon="upArrow"
+                    label={t("up")}
+                    run={() => run("up")}
+                  />
+                  <Action
+                    disabled={busy()}
+                    menu
+                    icon="downArrow"
+                    label={t("down")}
+                    run={() => run("down")}
+                  />
+                  <Action
+                    disabled={busy()}
+                    menu
+                    icon="copy"
+                    label={t("duplicate")}
+                    run={() => form(selected(), true)}
+                  />
+                  <Action
+                    disabled={busy()}
+                    menu
                     icon="trash"
                     label={t("move_to_trash")}
                     run={() => trashRows(key(), [key()])}
                   />
                 </If>
-                <Action icon="copy" label={t("copy_alt")} run={() => copy(content())} />
-                <Action icon="search" label={t("find")} run={() => searching.update((v) => !v)} />
+                <View class="border-t border-border" />
                 <Action
+                  disabled={busy()}
+                  menu
+                  icon="copy"
+                  label={t("copy_alt")}
+                  run={() => copy(content())}
+                />
+                <Action
+                  menu
+                  icon="search"
+                  disabled={folderSelected()}
+                  selected={findVisible()}
+                  label={t("find")}
+                  run={setEditorFind}
+                />
+                <Action
+                  disabled={busy()}
+                  menu
                   icon="list"
+                  selected={batch()}
                   label={t("select")}
                   run={() => {
-                    checked.set([]);
-                    batch.update((v) => !v);
-                    collapsed.set(false);
+                    const start = !batch();
+                    if (start) showProfiles();
+                    resetSelection(start);
                   }}
                 />
                 <If when={rows().some((n) => n.type === "remote")}>
                   <Action
+                    menu
                     icon="globe"
                     label={t("refresh_all")}
-                    disabled={!refreshableIds().size}
+                    disabled={busy() || !refreshableIds().size}
                     run={() => refreshAll()}
                   />
                 </If>
@@ -3924,6 +4570,7 @@ function App() {
             <Glyph icon="warning" />
             <Action
               icon="sync"
+              disabled={busy()}
               label={t("reset_search_history")}
               run={() => guard(workspace.resetHistory)}
             />
@@ -3944,6 +4591,7 @@ function App() {
               <Text class="flex-1 text-sm text-foreground">{issue().reason}</Text>
               <Action
                 icon="search"
+                disabled={busy()}
                 label={t("find") + " · " + rows().find((n) => n.id === issue().id)?.title}
                 run={() => {
                   cancelBlurSave();
@@ -3952,6 +4600,7 @@ function App() {
               />
               <If when={key() === issue().id}>
                 <Action
+                  disabled={busy()}
                   icon="copy"
                   label={t("copy_alt")}
                   run={() => guard(() => copyDraft(draftKey(), draft()))}
@@ -3960,7 +4609,10 @@ function App() {
             </View>
           )}
         </If>
-        <View class="h-7 bg-muted/50 flex-row items-center px-3 gap-2">
+        <If when={page() !== "form" && !editorVisible() && !confirm()}>
+          <MessageToast center={messages} inline />
+        </If>
+        <View class="h-9 bg-muted/50 flex-row items-center px-3 gap-2">
           <If when={!narrow() && !collapsed()}>
             <View style={{ width: listWidth() + 26 }} />
           </If>
@@ -3968,10 +4620,24 @@ function App() {
             {content().split("\n").length} {t("lines")} {content().length} {t("characters")}{" "}
           </Text>
           <If when={!!draft()}>
-            <Action label={t("pending")} run={() => run("save")} />
+            <If
+              when={narrow()}
+              else={
+                <Action compact disabled={busy()} label={t("pending")} run={() => run("save")} />
+              }
+            >
+              <Tool
+                small
+                disabled={busy()}
+                icon="save"
+                label={t("pending")}
+                run={() => run("save")}
+              />
+            </If>
           </If>
           <If when={!!draft() || damaged() === draftKey()}>
             <Tool
+              disabled={busy()}
               small
               icon="rotateccw"
               label={t("discard_draft")}
@@ -3993,21 +4659,49 @@ function App() {
               }}
             />
           </If>
-          <If when={specialView() === "preview"}>
-            <Action label={t("reapply")} run={() => run("apply")} />
+          <If when={previewVisible()}>
+            <If
+              when={narrow()}
+              else={
+                <Action compact disabled={busy()} label={t("reapply")} run={() => run("apply")} />
+              }
+            >
+              <Tool
+                small
+                disabled={busy()}
+                icon="rotateccw"
+                label={t("reapply")}
+                run={() => run("apply")}
+              />
+            </If>
           </If>
           <If when={!state().inSync && rows().some((n) => n.on)}>
-            <Text class={muted}>{t("out_of_sync")}</Text>
+            <Text
+              class={muted + " shrink"}
+              style={{ numberOfLines: 1 }}
+              accessibilityLabel={t("out_of_sync")}
+            >
+              {t("out_of_sync")}
+            </Text>
           </If>
-          <Tool
-            small
-            icon="search"
-            label={t("find")}
-            selected={searching()}
-            run={() => searching.update((v) => !v)}
-          />
-          <Tool small icon="copy" label={t("copy_alt")} run={() => copy(content())} />
-          <Tool small icon="sync" label={t("sync")} run={() => run("state")} />
+          <If when={page() === "editor"}>
+            <Tool
+              small
+              icon="search"
+              label={t("find")}
+              disabled={folderSelected()}
+              selected={findVisible()}
+              run={setEditorFind}
+            />
+            <Tool
+              disabled={busy()}
+              small
+              icon="copy"
+              label={t("copy_alt")}
+              run={() => copy(content())}
+            />
+          </If>
+          <Tool disabled={busy()} small icon="sync" label={t("sync")} run={() => run("state")} />
         </View>
       </If>
       <If when={page() === "form"}>
@@ -4029,184 +4723,189 @@ function App() {
             </Text>
             <Tool label={t("back")} icon="circlex" run={closeForm} />
           </View>
-          <Scroll testID="profile-fields" class="flex-1">
-            <View class="gap-4 p-5">
-              <If when={!editing()}>
-                <View class="flex-row flex-wrap gap-1">
-                  <Each of={kinds}>
-                    {(option) => (
-                      <Action
-                        disabled={formLocked()}
-                        icon={symbols[option()]}
-                        label={t(option())}
-                        selected={kind() === option()}
-                        run={() => kind.set(option())}
-                      />
-                    )}
-                  </Each>
-                </View>
-              </If>
-              <Text class="text-sm font-medium text-foreground">{t("name")}</Text>
-              <Input
-                readonly={formLocked()}
-                class={field}
-                autoFocus
-                placeholder={t("name")}
-                value={name()}
-                onChange={(e) => name.set(e.value)}
-              />
-              <If when={kind() === "remote"}>
-                <View class={row}>
-                  <Action
-                    disabled={formLocked()}
-                    label={t("subscription_url")}
-                    selected={!domain()}
-                    run={() => domain.set(false)}
-                  />
-                  <Action
-                    disabled={formLocked()}
-                    label={t("dns_lookup")}
-                    selected={domain()}
-                    run={() => domain.set(true)}
-                  />
-                </View>
-                <If
-                  when={domain()}
-                  else={
-                    <View class="gap-3">
-                      <Input
-                        readonly={formLocked()}
-                        class={field}
-                        placeholder="https://example.org/hosts"
-                        value={url()}
-                        onChange={(e) => url.set(e.value)}
-                      />
-                      <Input
-                        readonly={formLocked()}
-                        class={field + " h-20"}
-                        multiline
-                        placeholder={t("custom_ca_certificate_pem_optional")}
-                        value={pem()}
-                        onChange={(e) => pem.set(e.value)}
-                      />
-                      <View class={row}>
-                        <Toggle
+          <View class="flex-1">
+            <Scroll testID="profile-fields" class="flex-1">
+              <View class="gap-3 p-5">
+                <If when={!editing()}>
+                  <View class={wrap}>
+                    <Each of={kinds}>
+                      {(option) => (
+                        <Action
                           disabled={formLocked()}
-                          label={t("ignore_certificate_errors")}
-                          value={insecure()}
-                          change={(v) => insecure.set(v)}
+                          icon={symbols[option()]}
+                          label={t(option())}
+                          selected={kind() === option()}
+                          run={() => kind.set(option())}
                         />
-                        <Text class="text-sm text-orange-600">
-                          {t("ignore_certificate_errors_for_this")}
-                        </Text>
-                      </View>
-                    </View>
-                  }
-                >
-                  <Input
-                    readonly={formLocked()}
-                    class={field + " h-36"}
-                    multiline
-                    placeholder={t("one_domain_or_url_per")}
-                    value={domainList()}
-                    onChange={(e) => domainList.set(e.value)}
-                  />
-                  <If when={parsedDomains().duplicates > 0}>
-                    <Text class={muted}>
-                      {t("domain_duplicates").replace("{0}", String(parsedDomains().duplicates))}
-                    </Text>
-                  </If>
-                  <If when={parsedDomains().normalized > 0}>
-                    <Text class={muted}>
-                      {t("domain_normalized").replace("{0}", String(parsedDomains().normalized))}
-                    </Text>
-                  </If>
-                  <If when={parsedDomains().overLimit}>
-                    <Text class="text-sm text-red-600">
-                      {t("domain_limit_exceeded").replace("{0}", String(MAX_DOMAINS))}
-                    </Text>
-                  </If>
-                  <If when={validateDomains()}>
-                    <If when={!domainList().trim() && !keepEmptyDomains()}>
-                      <Text class="text-sm text-red-600">{t("domain_list_empty")}</Text>
-                    </If>
-                    <Each of={parsedDomains().errors}>
-                      {(error) => (
-                        <Text class="text-sm text-red-600">
-                          {t("domain_line_error")
-                            .replace("{0}", String(error().line))
-                            .replace("{1}", () => error().value)}
-                        </Text>
                       )}
                     </Each>
-                  </If>
+                  </View>
                 </If>
-                <Text class={muted}>{t("refresh_interval_in_seconds_0")}</Text>
+                <Text class="text-sm font-medium text-foreground">{t("name")}</Text>
                 <Input
                   readonly={formLocked()}
                   class={field}
-                  value={interval()}
-                  onChange={(e) => interval.set(e.value)}
+                  autoFocus
+                  placeholder={t("name")}
+                  value={name()}
+                  onChange={(e) => name.set(e.value)}
                 />
-              </If>
-              <If when={kind() === "folder"}>
-                <View class={row}>
-                  <Each of={[t("inherit"), t("single"), t("select")]}>
-                    {(t, i) => (
+                <If when={kind() === "remote"}>
+                  <View class={wrap}>
+                    <Action
+                      disabled={formLocked()}
+                      label={t("subscription_url")}
+                      selected={!domain()}
+                      run={() => domain.set(false)}
+                    />
+                    <Action
+                      disabled={formLocked()}
+                      label={t("dns_lookup")}
+                      selected={domain()}
+                      run={() => domain.set(true)}
+                    />
+                  </View>
+                  <If
+                    when={domain()}
+                    else={
+                      <View class="gap-3">
+                        <Input
+                          readonly={formLocked()}
+                          class={field}
+                          placeholder="https://example.org/hosts"
+                          value={url()}
+                          onChange={(e) => url.set(e.value)}
+                        />
+                        <Input
+                          readonly={formLocked()}
+                          class={field + " h-20"}
+                          multiline
+                          placeholder={t("custom_ca_certificate_pem_optional")}
+                          value={pem()}
+                          onChange={(e) => pem.set(e.value)}
+                        />
+                        <View class={row}>
+                          <Toggle
+                            disabled={formLocked()}
+                            label={t("ignore_certificate_errors")}
+                            value={insecure()}
+                            change={(v) => insecure.set(v)}
+                          />
+                          <Text class="flex-1 text-sm text-orange-700 dark:text-orange-300">
+                            {t("ignore_certificate_errors_for_this")}
+                          </Text>
+                        </View>
+                      </View>
+                    }
+                  >
+                    <Input
+                      readonly={formLocked()}
+                      class={field + " h-36"}
+                      multiline
+                      placeholder={t("one_domain_or_url_per")}
+                      value={domainList()}
+                      onChange={(e) => domainList.set(e.value)}
+                    />
+                    <If when={parsedDomains().duplicates > 0}>
+                      <Text class={muted}>
+                        {t("domain_duplicates").replace("{0}", String(parsedDomains().duplicates))}
+                      </Text>
+                    </If>
+                    <If when={parsedDomains().normalized > 0}>
+                      <Text class={muted}>
+                        {t("domain_normalized").replace("{0}", String(parsedDomains().normalized))}
+                      </Text>
+                    </If>
+                    <If when={parsedDomains().overLimit}>
+                      <Text class="text-sm text-red-600">
+                        {t("domain_limit_exceeded").replace("{0}", String(MAX_DOMAINS))}
+                      </Text>
+                    </If>
+                    <If when={validateDomains()}>
+                      <If when={!domainList().trim() && !keepEmptyDomains()}>
+                        <Text class="text-sm text-red-600">{t("domain_list_empty")}</Text>
+                      </If>
+                      <Each of={parsedDomains().errors}>
+                        {(error) => (
+                          <Text class="text-sm text-red-600">
+                            {t("domain_line_error")
+                              .replace("{0}", String(error().line))
+                              .replace("{1}", () => error().value)}
+                          </Text>
+                        )}
+                      </Each>
+                    </If>
+                  </If>
+                  <Text class={muted}>{t("refresh_interval_in_seconds_0")}</Text>
+                  <Input
+                    readonly={formLocked()}
+                    class={field}
+                    value={interval()}
+                    onChange={(e) => interval.set(e.value)}
+                  />
+                </If>
+                <If when={kind() === "folder"}>
+                  <View class={wrap}>
+                    <Each of={[t("inherit"), t("single"), t("select")]}>
+                      {(t, i) => (
+                        <Action
+                          disabled={formLocked()}
+                          label={t()}
+                          selected={mode() === i()}
+                          run={() => mode.set(i())}
+                        />
+                      )}
+                    </Each>
+                  </View>
+                </If>
+                <If when={kind() === "group"}>
+                  <Text class={muted}>{t("group_members_merge_in_selection")}</Text>
+                  <Each
+                    of={rows().filter((r) => r.type !== "folder" && !blockedMembers().has(r.id))}
+                  >
+                    {(r) => (
+                      <View class={row}>
+                        <Toggle
+                          checkbox
+                          disabled={formLocked()}
+                          label={r().title}
+                          value={members().includes(r().id)}
+                          change={(on) =>
+                            members.update((m) =>
+                              on ? [...m, r().id] : m.filter((x) => x !== r().id),
+                            )
+                          }
+                        />
+                        <Text class="text-foreground">{r().title}</Text>
+                      </View>
+                    )}
+                  </Each>
+                </If>
+                <Text class={muted}>{t("parent_folder")}</Text>
+                <View class={wrap}>
+                  <Action
+                    disabled={formLocked()}
+                    label={t("root")}
+                    selected={!parent()}
+                    run={() => parent.set("")}
+                  />
+                  <Each of={rows().filter((r) => r.type === "folder" && r.id !== editing())}>
+                    {(r) => (
                       <Action
                         disabled={formLocked()}
-                        label={t()}
-                        selected={mode() === i()}
-                        run={() => mode.set(i())}
+                        icon="folder"
+                        label={r().title}
+                        selected={parent() === r().id}
+                        run={() => parent.set(r().id)}
                       />
                     )}
                   </Each>
                 </View>
-              </If>
-              <If when={kind() === "group"}>
-                <Text class={muted}>{t("group_members_merge_in_selection")}</Text>
-                <Each of={rows().filter((r) => r.type !== "folder" && !blockedMembers().has(r.id))}>
-                  {(r) => (
-                    <View class={row}>
-                      <Toggle
-                        disabled={formLocked()}
-                        label={r().title}
-                        value={members().includes(r().id)}
-                        change={(on) =>
-                          members.update((m) =>
-                            on ? [...m, r().id] : m.filter((x) => x !== r().id),
-                          )
-                        }
-                      />
-                      <Text class="text-foreground">{r().title}</Text>
-                    </View>
-                  )}
-                </Each>
-              </If>
-              <Text class={muted}>{t("parent_folder")}</Text>
-              <View class="flex-row flex-wrap">
-                <Action
-                  disabled={formLocked()}
-                  label={t("root")}
-                  selected={!parent()}
-                  run={() => parent.set("")}
-                />
-                <Each of={rows().filter((r) => r.type === "folder" && r.id !== editing())}>
-                  {(r) => (
-                    <Action
-                      disabled={formLocked()}
-                      icon="folder"
-                      label={r().title}
-                      selected={parent() === r().id}
-                      run={() => parent.set(r().id)}
-                    />
-                  )}
-                </Each>
               </View>
-            </View>
-          </Scroll>
-
-          <View class="flex-row flex-wrap items-center justify-between gap-2 p-4 border-t border-border">
+            </Scroll>
+            <MessageToast center={messages} inline />
+          </View>
+          <View class="flex-row flex-wrap items-center justify-end gap-2 p-4 border-t border-border">
             <If when={editing()}>
               <Action
                 disabled={formLocked()}
@@ -4218,12 +4917,12 @@ function App() {
                 }}
               />
             </If>
-            <View class={row}>
+            <View class="flex-1" />
+            <View class={wrap}>
               <Action disabled={formLocked()} label={t("cancel")} run={closeForm} />
               <Action disabled={formLocked()} primary label={t("save_profile")} run={submit} />
             </View>
           </View>
-          <MessageToast center={messages} />
         </Dialog>
       </If>
       <If when={confirm()}>
@@ -4231,28 +4930,37 @@ function App() {
           role="alertdialog"
           backdropClass="bg-black/30"
           animation="fade"
-          class="rounded-xl border border-border bg-background p-5 gap-5 shadow-lg"
+          class="m-auto rounded-xl border border-border bg-background p-5 gap-5 shadow-lg"
           style={{ width: Math.min(400, windowSize().width - 24) }}
-          onOpenChange={() => confirm.set("")}
+          backdropTestID="confirm-backdrop"
+          closeOnEscape={!busy()}
+          closeOnBackdropPress={!busy()}
+          closeOnSwipe={!busy()}
+          onOpenChange={() => {
+            if (!busy()) confirm.set("");
+          }}
         >
           <Text class="text-foreground">{confirm()}</Text>
-          <View class="flex-row justify-end gap-2">
-            <Action label={t("cancel")} run={() => confirm.set("")} />
+          <View class="flex-row flex-wrap justify-end gap-2">
+            <Action disabled={busy()} label={t("cancel")} run={() => confirm.set("")} />
             <Action
               primary
+              disabled={busy()}
               label={t("confirm_action")}
               run={() => {
                 if (!confirm() || busy()) return;
                 const action = proceed;
-                if (action !== confirmLimit) proceed = () => {};
+                if (action !== confirmLimit) {
+                  proceed = () => {};
+                  confirm.set("");
+                }
                 action();
-                if (action !== confirmLimit) confirm.set("");
               }}
             />
           </View>
         </Dialog>
       </If>
-      <If when={page() !== "form" && !confirm()}>
+      <If when={!connected() && !confirm()}>
         <MessageToast center={messages} />
       </If>
       <MessageList center={messages} />

@@ -42,7 +42,7 @@ export function createMessages() {
 
 type Props = { center: ReturnType<typeof createMessages> };
 
-export function MessageToast(props: Props) {
+export function MessageToast(props: Props & { inline?: boolean }) {
   const center = props.center;
   const message = center.current;
   return (
@@ -51,14 +51,21 @@ export function MessageToast(props: Props) {
         testID="message-toast"
         role={message()?.failed ? "alert" : "status"}
         accessibilityLiveRegion={message()?.failed ? "assertive" : "polite"}
-        class="absolute right-3 top-12 z-50 flex-row items-center gap-2 p-3 rounded-lg border border-border bg-background shadow-lg"
-        style={{ width: Math.min(320, windowSize().width - 24) }}
+        class={
+          "flex-row items-center gap-2 border-border bg-background " +
+          (props.inline
+            ? "border-t px-3 py-2"
+            : "absolute right-3 top-12 z-50 p-3 rounded-lg border shadow-lg")
+        }
+        style={props.inline ? undefined : { width: Math.min(320, windowSize().width - 24) }}
       >
         <Glyph icon={!message() ? "sync" : message()!.failed ? "warning" : "success"} />
-        <View class="flex-1 gap-1">
-          <Text class="text-sm font-semibold text-foreground">{message()?.title ?? t("working")}</Text>
+        <View class={props.inline ? "flex-1 flex-row items-center gap-2" : "flex-1 gap-1"}>
+          <Text class="text-sm font-semibold text-foreground">
+            {message()?.title ?? t("working")}
+          </Text>
           <If when={message()?.detail}>
-            <Text class="text-xs text-muted-foreground" style={{ numberOfLines: 3 }}>
+            <Text class="text-xs text-muted-foreground shrink" style={{ numberOfLines: 3 }}>
               {message()?.detail}
             </Text>
           </If>
@@ -120,7 +127,9 @@ export function MessageList(props: Props) {
                   small
                   label={t("delete")}
                   icon="circlex"
-                  run={() => center.items.update((list) => list.filter((entry) => entry.id !== m().id))}
+                  run={() =>
+                    center.items.update((list) => list.filter((entry) => entry.id !== m().id))
+                  }
                 />
               </View>
             )}
