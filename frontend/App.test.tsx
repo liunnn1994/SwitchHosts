@@ -3495,19 +3495,25 @@ test("history recording is independent of unapplied retention settings", async (
   expect("limit" in (requests[1] as object)).toBe(false);
 });
 test("retention confirmation keeps the requested limit across edits during a conflict", async () => {
+  const gate = responseGate();
   const { app, requests } = await loggedIn(false, false, {
     conflict: true,
-    delay: 450,
+    hold: (action) => (action === "recording" ? gate.waiting : undefined),
   });
   await app.press("label:History");
   await app.type("id:history-limit", " ");
   await app.keyboard.press("mod+a");
   await app.type("id:history-limit", "2");
-  await app.press("Save limit");
-  await app.waitUntil(() => requests.length === 2);
-  await app.type("id:history-limit", " ");
-  await app.keyboard.press("mod+a");
-  await app.type("id:history-limit", "1");
+  try {
+    await app.press("Save limit");
+    await app.waitUntil(() => requests.length === 2);
+    await app.type("id:history-limit", " ");
+    await app.keyboard.press("mod+a");
+    await app.type("id:history-limit", "1");
+    await app.waitFor("text:1");
+  } finally {
+    gate.release();
+  }
   await app.waitUntil(() => app.texts().some((text) => text.includes("Trim history · Delete 1?")));
   await app.press("label:Confirm");
   await app.waitFor("Saved");
