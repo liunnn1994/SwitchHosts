@@ -77,7 +77,11 @@ mise tasks
 
 发布前先执行 `mise run verify`，打包命令不会重复运行测试。首次验证会下载并校验 TLC，详见[模型范围与反例](tla/README.md)。Linux 构建依赖见 [CI 配置](.github/workflows/desktop.yml)。
 
-Windows 构建需要 Windows SDK 的 rc.exe 和 NSIS 3 的 makensis.exe，生成 `dist/SwitchHosts.exe` 和 `dist/SwitchHosts-Setup.exe`。macOS 和 Linux 生成 `dist/SwitchHosts-<platform>-portable.tar.gz`。桌面端默认启动检查更新，可在设置中关闭或手动检查。支持 NSH 已配置的签名更新源和可安装包。当前自定义构建未配置签名源，使用 `liunnn1994/SwitchHosts` 的 GitHub Releases 最新正式版和上述同名平台包，下载后退出应用再手动安装或解压。版本标签使用 `vX.Y.Z`，与 Cargo 和 NSH 版本同步。CI 构建产物需要发布到 Releases 才能被检查到。未配置 macOS 常驻特权助手。
+推送到 `main`、提交 PR 或手动运行 Desktop 时，GitHub Actions 在 Windows、macOS 和 Linux 上分别原生构建 x64（`x86_64`）和 ARM64（`aarch64`）。[NSH 0.11.1](https://github.com/longbridge/nsh/releases/tag/v0.11.1) 没有提供 32 位桌面运行时。每个任务上传一个归档，文件名为 `SwitchHosts-<版本>-<系统>-<架构>`。Windows 使用 `.zip`，macOS 和 Linux 使用 `.tar.gz`。本地 Windows 打包需要 Windows SDK 的 rc.exe 和 NSIS 3 的 makensis.exe，还会保留 `dist/SwitchHosts.exe` 和 `dist/SwitchHosts-Setup.exe`。
+
+正式发布时同步更新 `backend/Cargo.toml`、`backend/Cargo.lock` 和 `frontend/nsh.json` 的应用版本，再推送对应的 `vX.Y.Z` 标签。六项构建全部成功后，工作流用 `gh release create --generate-notes` 发布这六个归档。普通分支推送不会创建 Release。
+
+桌面端默认启动检查更新，可在设置中关闭或手动检查。支持 NSH 已配置的签名更新源和可安装包。当前自定义构建未配置签名源，使用 `liunnn1994/SwitchHosts` 的 GitHub Releases 最新正式版，按版本、系统和架构选择归档，下载后退出应用再手动解压。未配置 macOS 常驻特权助手。
 
 ## 数据和 API
 

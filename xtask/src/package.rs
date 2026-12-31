@@ -39,7 +39,7 @@ fn windows_resource(stage: &Path, build: &mut Command) -> Result {
     Ok(())
 }
 
-fn installer(dir: &Path) -> Result {
+fn installer(dir: &Path, version: &str) -> Result {
     let nsis = env::split_paths(&env::var_os("PATH").unwrap_or_default())
         .map(|dir| dir.join("makensis.exe"))
         .chain(env::var_os("ProgramFiles(x86)").map(|p| PathBuf::from(p).join("NSIS/makensis.exe")))
@@ -48,8 +48,6 @@ fn installer(dir: &Path) -> Result {
         )
         .find(|path| path.is_file())
         .ok_or("Install NSIS 3 or add makensis.exe to PATH")?;
-    let config: serde_json::Value = serde_json::from_slice(&fs::read("frontend/nsh.json")?)?;
-    let version = config["version"].as_str().ok_or("Missing NSH version")?;
     run(Command::new(nsis)
         .arg("/V2")
         .arg(format!("/DVERSION={version}"))
@@ -61,6 +59,9 @@ fn installer(dir: &Path) -> Result {
 
 pub fn package() -> Result {
     let os = env::consts::OS;
+    let config: serde_json::Value = serde_json::from_slice(&fs::read("frontend/nsh.json")?)?;
+    let version = config["version"].as_str().ok_or("Missing NSH version")?;
+    let release = format!("SwitchHosts-{version}-{os}-{}", env::consts::ARCH);
     if !matches!(os, "windows" | "linux" | "macos") {
         return Err(format!("Unsupported platform: {os}").into());
     }
@@ -99,7 +100,14 @@ pub fn package() -> Result {
             bundle("web", &dir.join("web"))?;
             notices(&dir.join("web/SwitchHosts/licenses"))?;
             compile(&mut build, root.join("dist/SwitchHosts.exe"))?;
-            installer(&dir)
+            installer(&dir, version)?;
+            let tar = PathBuf::from(env::var_os("SystemRoot").ok_or("Missing SystemRoot")?)
+                .join("System32/tar.exe");
+            run(Command::new(tar).current_dir("dist").args([
+                "-acf",
+                &format!("{release}.zip"),
+                "SwitchHosts.exe",
+            ]))
         }
         "macos" => {
             let app = dir.join("SwitchHosts.app");
@@ -110,22 +118,22 @@ pub fn package() -> Result {
             run(Command::new("codesign")
                 .args(["--force", "--deep", "--sign", "-"])
                 .arg(app))?;
-            archive(&dir, os)
+            archive(&dir, &release)
         }
         "linux" => {
             fs::rename(client.join("SwitchHosts"), &dir)?;
             bundle("web", &dir.join("web"))?;
             compile(&mut build, dir.join("SwitchHosts"))?;
-            archive(&dir, os)
+            archive(&dir, &release)
         }
         _ => unreachable!(),
     }
 }
 
-fn archive(dir: &Path, os: &str) -> Result {
+fn archive(dir: &Path, release: &str) -> Result {
     fs::copy("README.md", dir.join("README.md"))?;
     notices(dir)?;
-    let archive = format!("dist/SwitchHosts-{os}-portable.tar.gz");
+    let archive = format!("dist/{release}.tar.gz");
     run(Command::new("tar")
         .args(["-czf", &archive, "-C"])
         .arg(dir)

@@ -242,16 +242,16 @@ fn release_for_platform(release: &Value) -> HostResult<Value> {
             .collect::<std::result::Result<Vec<_>, _>>()
     };
     let parts = version(tag)?;
-    if parts.len() != 3 || parts <= version(env!("CARGO_PKG_VERSION"))? {
+    if parts <= version(env!("CARGO_PKG_VERSION"))? {
         return Ok(Value::Null);
     }
-    let name = if cfg!(windows) {
-        "SwitchHosts-Setup.exe"
-    } else if cfg!(target_os = "macos") {
-        "SwitchHosts-macos-portable.tar.gz"
-    } else {
-        "SwitchHosts-linux-portable.tar.gz"
+    let [major, minor, patch] = parts[..] else {
+        return Ok(Value::Null);
     };
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let ext = if cfg!(windows) { "zip" } else { "tar.gz" };
+    let name = format!("SwitchHosts-{major}.{minor}.{patch}-{os}-{arch}.{ext}");
     if !release["assets"]
         .as_array()
         .is_some_and(|a| a.iter().any(|v| v["name"] == name))
@@ -510,7 +510,13 @@ mod tests {
     fn release_requires_a_newer_platform_asset() {
         let mut release = json!({"tag_name":"v99.0.0","assets":[]});
         assert!(release_for_platform(&release).unwrap().is_null());
-        release["assets"] = json!([{"name":"SwitchHosts-Setup.exe"},{"name":"SwitchHosts-linux-portable.tar.gz"},{"name":"SwitchHosts-macos-portable.tar.gz"}]);
+        let os = std::env::consts::OS;
+        let arch = std::env::consts::ARCH;
+        let other = if arch == "x86_64" { "aarch64" } else { "x86_64" };
+        let ext = if cfg!(windows) { "zip" } else { "tar.gz" };
+        release["assets"] = json!([{"name":format!("SwitchHosts-99.0.0-{os}-{other}.{ext}")}]);
+        assert!(release_for_platform(&release).unwrap().is_null());
+        release["assets"][0]["name"] = json!(format!("SwitchHosts-99.0.0-{os}-{arch}.{ext}"));
         assert_eq!(release_for_platform(&release).unwrap()["tag"], "v99.0.0");
         release["tag_name"] = json!(env!("CARGO_PKG_VERSION"));
         assert!(release_for_platform(&release).unwrap().is_null());
